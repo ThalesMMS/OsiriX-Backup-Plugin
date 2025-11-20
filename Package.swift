@@ -26,13 +26,18 @@ let package = Package(
             sources: [
                 "Core/OsiriXBackupCore.swift",
                 "Core/FindscuLocator.swift",
-                "Core/StudyTransferPipeline.swift"
+                "Core/StudyTransferPipeline.swift",
+                "Core/ConfigurationValidator.swift",
+                "Core/StorescuLocator.swift",
+                "Core/DCMTKStudySender.swift",
+                "Core/TransferErrorHandler.swift",
+                "Core/AsyncProcessRunner.swift"
             ]
         ),
         .testTarget(
-            name: "OsiriXBackupPluginTests",
+            name: "OsiriXBackupTests",
             dependencies: ["OsiriXBackupPlugin"],
-            path: "Tests/OsiriXBackupPluginTests"
+            path: "Tests/OsiriXBackupTests"
         )
     ]
 )

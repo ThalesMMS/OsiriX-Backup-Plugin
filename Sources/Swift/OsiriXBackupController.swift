@@ -17,11 +17,33 @@ final class OsiriXBackupController: NSObject {
 
     init(
         pluginFilter: PluginFilter,
-        transferPipeline: OsiriXStudyTransferPipeline = OsiriXStudyTransferPipeline()
+        transferPipeline: OsiriXStudyTransferPipeline? = nil
     ) {
         self.pluginFilter = pluginFilter
-        self.transferPipeline = transferPipeline
+
+        // Create transfer pipeline with real DCMTK sender if not provided
+        if let transferPipeline {
+            self.transferPipeline = transferPipeline
+        } else {
+            // Will be initialized after super.init() to access self
+            self.transferPipeline = OsiriXStudyTransferPipeline()
+        }
+
         super.init()
+
+        // Initialize with real DCMTK sender if no custom pipeline was provided
+        if transferPipeline == nil {
+            self.transferPipeline = createDefaultTransferPipeline()
+        }
+    }
+
+    private func createDefaultTransferPipeline() -> OsiriXStudyTransferPipeline {
+        let sender = DCMTKStudySender(storescu: storescuLocator)
+        return OsiriXStudyTransferPipeline(
+            queue: OsiriXTransferQueue(),
+            sender: sender,
+            integrityValidator: DefaultStudyIntegrityValidator()
+        )
     }
 
     deinit {
@@ -111,6 +133,7 @@ final class OsiriXBackupController: NSObject {
     private var skipVerification = false
     private var useSimpleVerification = true
     private var findscuPath: String?
+    private var storescuPath: String?
     private lazy var findscuLocator: FindscuLocator = {
         let environment = FindscuLocator.Environment(
             fileManager: FileManager.default,
@@ -134,6 +157,31 @@ final class OsiriXBackupController: NSObject {
             bundledExecutablePath: { [weak self] in self?.bundledFindscuPath() }
         )
         return FindscuLocator(environment: environment)
+    }()
+
+    private lazy var storescuLocator: StorescuLocator = {
+        let environment = StorescuLocator.Environment(
+            fileManager: FileManager.default,
+            processRunner: DefaultStorescuProcessRunner(),
+            candidatePaths: [
+                "/opt/homebrew/bin/storescu",
+                "/usr/local/bin/storescu",
+                "/opt/dcmtk/bin/storescu",
+                "/usr/bin/storescu"
+            ],
+            cachedPathProvider: { [weak self] in self?.storescuPath },
+            updateCachedPath: { [weak self] path in
+                self?.storescuPath = path
+                guard let self else { return }
+                if let path {
+                    self.defaults.set(path, forKey: "OsiriXBackupStorescuPath")
+                } else {
+                    self.defaults.removeObject(forKey: "OsiriXBackupStorescuPath")
+                }
+            },
+            bundledExecutablePath: { [weak self] in self?.bundledStorescuPath() }
+        )
+        return StorescuLocator(environment: environment)
     }()
 
     private let defaults = UserDefaults.standard
@@ -403,6 +451,7 @@ final class OsiriXBackupController: NSObject {
         aeDestination = defaults.string(forKey: "OsiriXBackupAEDestination") ?? "DESTINO"
         aeTitle = defaults.string(forKey: "OsiriXBackupAETitle") ?? "OSIRIX"
         findscuPath = defaults.string(forKey: "OsiriXBackupFindscuPath")
+        storescuPath = defaults.string(forKey: "OsiriXBackupStorescuPath")
         skipVerification = defaults.bool(forKey: "OsiriXBackupSkipVerification")
 
         if defaults.object(forKey: "OsiriXBackupUseSimpleVerification") == nil {
@@ -443,14 +492,30 @@ final class OsiriXBackupController: NSObject {
     }
 
     private func validateConfiguration() -> Bool {
-        if hostAddress.isEmpty || portNumber <= 0 || aeDestination.isEmpty || aeTitle.isEmpty {
+        let config = DicomConfiguration(
+            host: hostAddress,
+            port: portNumber,
+            callingAE: aeTitle,
+            calledAE: aeDestination
+        )
+
+        let result = ConfigurationValidator.validate(config)
+
+        if !result.isValid {
             let alert = NSAlert()
-            alert.messageText = "Configurações Incompletas"
-            alert.informativeText = "Preencha todas as configurações antes de iniciar o backup."
+            alert.messageText = "Configuração Inválida"
+            alert.informativeText = result.errorMessage
+
+            if !result.recoverySuggestions.isEmpty {
+                alert.informativeText += "\n\nSugestões:\n" + result.recoverySuggestions
+            }
+
             alert.addButton(withTitle: "OK")
+            alert.alertStyle = .warning
             alert.runModal()
             return false
         }
+
         return true
     }
 
@@ -577,10 +642,17 @@ final class OsiriXBackupController: NSObject {
                 state.retryCounts[study.studyUID] = attempts
                 if attempts < 3 {
                     state.pendingStudies.append(study)
+                    NSLog("[OsiriXBackupController] Tentativa %d de 3 falhou para estudo %@. Reagendando...", attempts, study.studyUID)
                 } else {
                     state.completedCount += 1
                     state.hadTransferFailures = true
                     NSLog("[OsiriXBackupController] Falha persistente ao enviar estudo %@. Ignorando após 3 tentativas.", study.studyUID)
+
+                    // Show error to user for persistent failures
+                    DispatchQueue.main.async {
+                        let errorType = TransferErrorType.unknown("Falha após 3 tentativas de transferência")
+                        TransferErrorHandler.presentError(errorType, studyUID: study.studyUID)
+                    }
                 }
             }
 
@@ -881,104 +953,195 @@ final class OsiriXBackupController: NSObject {
         return nil
     }
 
+    private func bundledStorescuPath() -> String? {
+        let pluginBundle = resourceBundle
+        let resourcePath = pluginBundle.path(forResource: "storescu", ofType: nil)
+        if let resourcePath, FileManager.default.isExecutableFile(atPath: resourcePath) {
+            return resourcePath
+        }
+
+        if let bundlePath = pluginBundle.bundlePath as NSString? {
+            let candidate = bundlePath.appendingPathComponent("Contents/Resources/storescu")
+            if FileManager.default.isExecutableFile(atPath: candidate) {
+                return candidate
+            }
+        }
+
+        return nil
+    }
+
     private func studyExistsOnDestination(studyUID: String) -> Bool {
         guard let findscuPath = resolveFindscuPath() else { return false }
 
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: findscuPath)
-        process.arguments = [
-            "-v",
-            "-aet", aeTitle,
-            "-aec", aeDestination,
-            "-P",
-            "-k", "QueryRetrieveLevel=STUDY",
-            "-k", "StudyInstanceUID=\(studyUID)",
-            hostAddress,
-            "\(portNumber)"
-        ]
-
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        process.standardError = pipe
-
         do {
-            try process.run()
-        } catch {
-            NSLog("[OsiriXBackupController] Não foi possível executar findscu: %@", error.localizedDescription)
-            return false
-        }
-
-        process.waitUntilExit()
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        let output = String(data: data, encoding: .utf8) ?? ""
-
-        guard process.terminationStatus == 0 else {
-            let reason = process.terminationReason
-            NSLog(
-                "[OsiriXBackupController] findscu falhou ao verificar estudo %@: status=%d reason=%@ output=%@",
-                studyUID,
-                process.terminationStatus,
-                String(describing: reason),
-                output
+            let result = try AsyncProcessRunner.runSynchronously(
+                executablePath: findscuPath,
+                arguments: [
+                    "-v",
+                    "-aet", aeTitle,
+                    "-aec", aeDestination,
+                    "-P",
+                    "-k", "QueryRetrieveLevel=STUDY",
+                    "-k", "StudyInstanceUID=\(studyUID)",
+                    hostAddress,
+                    "\(portNumber)"
+                ],
+                timeout: 30.0
             )
-            DispatchQueue.main.async { [weak self] in
-                self?.presentFindscuExecutionFailureAlert(status: process.terminationStatus, reason: reason, output: output)
+
+            guard result.success else {
+                NSLog(
+                    "[OsiriXBackupController] findscu falhou ao verificar estudo %@: status=%d reason=%@ output=%@",
+                    studyUID,
+                    result.exitCode,
+                    String(describing: result.terminationReason),
+                    result.combinedOutput
+                )
+                DispatchQueue.main.async { [weak self] in
+                    self?.presentFindscuExecutionFailureAlert(
+                        status: result.exitCode,
+                        reason: result.terminationReason,
+                        output: result.combinedOutput
+                    )
+                }
+                return false
             }
+
+            return result.output.contains(studyUID)
+        } catch {
+            NSLog("[OsiriXBackupController] Erro ao executar findscu: %@", error.localizedDescription)
             return false
         }
+    }
 
-        return output.contains(studyUID)
+    /// Asynchronous version of studyExistsOnDestination (non-blocking)
+    private func studyExistsOnDestinationAsync(
+        studyUID: String,
+        completion: @escaping (Bool) -> Void
+    ) {
+        guard let findscuPath = resolveFindscuPath() else {
+            completion(false)
+            return
+        }
+
+        AsyncProcessRunner.run(
+            executablePath: findscuPath,
+            arguments: [
+                "-v",
+                "-aet", aeTitle,
+                "-aec", aeDestination,
+                "-P",
+                "-k", "QueryRetrieveLevel=STUDY",
+                "-k", "StudyInstanceUID=\(studyUID)",
+                hostAddress,
+                "\(portNumber)"
+            ],
+            timeout: 30.0
+        ) { [weak self] result in
+            guard let self else {
+                completion(false)
+                return
+            }
+
+            switch result {
+            case .success(let processResult):
+                if processResult.success {
+                    completion(processResult.output.contains(studyUID))
+                } else {
+                    NSLog(
+                        "[OsiriXBackupController] findscu falhou ao verificar estudo %@: status=%d",
+                        studyUID,
+                        processResult.exitCode
+                    )
+                    completion(false)
+                }
+
+            case .failure(let error):
+                NSLog("[OsiriXBackupController] Erro ao executar findscu: %@", error.localizedDescription)
+                completion(false)
+            }
+        }
     }
 
     private func studyExistsWithCountCheck(studyUID: String) -> Bool {
         guard let findscuPath = resolveFindscuPath() else { return false }
 
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: findscuPath)
-        process.arguments = [
-            "-S", "-xi",
-            "-k", "0008,0052=STUDY",
-            "-k", "0020,000D=\(studyUID)",
-            "-k", "0020,1200",
-            "-k", "0020,1206",
-            "-aet", aeTitle,
-            "-aec", aeDestination,
-            "-to", "30",
-            hostAddress,
-            "\(portNumber)"
-        ]
-
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        process.standardError = pipe
-
         do {
-            try process.run()
+            let result = try AsyncProcessRunner.runSynchronously(
+                executablePath: findscuPath,
+                arguments: [
+                    "-S", "-xi",
+                    "-k", "0008,0052=STUDY",
+                    "-k", "0020,000D=\(studyUID)",
+                    "-k", "0020,1200",
+                    "-k", "0020,1206",
+                    "-aet", aeTitle,
+                    "-aec", aeDestination,
+                    "-to", "30",
+                    hostAddress,
+                    "\(portNumber)"
+                ],
+                timeout: 35.0
+            )
+
+            guard result.success else {
+                NSLog(
+                    "[OsiriXBackupController] findscu falhou em verificação simplificada para %@: status=%d",
+                    studyUID,
+                    result.exitCode
+                )
+                DispatchQueue.main.async { [weak self] in
+                    self?.presentFindscuExecutionFailureAlert(
+                        status: result.exitCode,
+                        reason: result.terminationReason,
+                        output: result.combinedOutput
+                    )
+                }
+                return false
+            }
+
+            return result.output.contains("# Dicom-Data-Set")
         } catch {
             NSLog("[OsiriXBackupController] Erro ao executar findscu em modo simplificado: %@", error.localizedDescription)
             return false
         }
+    }
 
-        process.waitUntilExit()
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        let output = String(data: data, encoding: .utf8) ?? ""
-
-        guard process.terminationStatus == 0 else {
-            let reason = process.terminationReason
-            NSLog(
-                "[OsiriXBackupController] findscu falhou em verificação simplificada para %@: status=%d reason=%@ output=%@",
-                studyUID,
-                process.terminationStatus,
-                String(describing: reason),
-                output
-            )
-            DispatchQueue.main.async { [weak self] in
-                self?.presentFindscuExecutionFailureAlert(status: process.terminationStatus, reason: reason, output: output)
-            }
-            return false
+    /// Asynchronous version of studyExistsWithCountCheck (non-blocking)
+    private func studyExistsWithCountCheckAsync(
+        studyUID: String,
+        completion: @escaping (Bool) -> Void
+    ) {
+        guard let findscuPath = resolveFindscuPath() else {
+            completion(false)
+            return
         }
 
-        return output.contains("# Dicom-Data-Set")
+        AsyncProcessRunner.run(
+            executablePath: findscuPath,
+            arguments: [
+                "-S", "-xi",
+                "-k", "0008,0052=STUDY",
+                "-k", "0020,000D=\(studyUID)",
+                "-k", "0020,1200",
+                "-k", "0020,1206",
+                "-aet", aeTitle,
+                "-aec", aeDestination,
+                "-to", "30",
+                hostAddress,
+                "\(portNumber)"
+            ],
+            timeout: 35.0
+        ) { result in
+            switch result {
+            case .success(let processResult):
+                completion(processResult.success && processResult.output.contains("# Dicom-Data-Set"))
+
+            case .failure(let error):
+                NSLog("[OsiriXBackupController] Erro ao executar findscu: %@", error.localizedDescription)
+                completion(false)
+            }
+        }
     }
 }
 
