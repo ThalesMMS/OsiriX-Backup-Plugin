@@ -159,9 +159,14 @@ public final class OsiriXStudyTransferPipeline {
 
             return StudyTransferOutcome(success: success, expectedHash: expectedHash, queueItem: item)
         } catch {
-            item.lastError = "\(error)"
-            item.status = .failed
+            // Use enhanced error handling
+            let errorType = TransferErrorHandler.classify(error)
+            item.setError(errorType)
             item.completionDate = Date()
+
+            // Log detailed error information
+            TransferErrorHandler.logError(errorType, studyUID: studyUID)
+
             return StudyTransferOutcome(success: false, expectedHash: nil, queueItem: item)
         }
     }
