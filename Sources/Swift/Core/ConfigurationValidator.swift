@@ -1,4 +1,9 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 
 /// Errors that can occur during configuration validation
 public enum ConfigurationValidationError: LocalizedError {
@@ -132,7 +137,10 @@ public final class ConfigurationValidator {
 
     /// Validates a host address (IP or hostname)
     /// - Parameter host: The host address to validate
-    /// - Returns: ConfigurationValidationError if invalid, nil if valid
+    /// Validates a host string for DICOM configuration.
+    /// - Parameters:
+    ///   - host: The host value to validate. Leading and trailing whitespace and newlines are ignored.
+    /// - Returns: A `ConfigurationValidationError` describing why the host is invalid, or `nil` if the host is valid.
     public static func validateHost(_ host: String) -> ConfigurationValidationError? {
         let trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines)
 
@@ -150,17 +158,20 @@ public final class ConfigurationValidator {
             return nil
         }
 
+        if looksLikeIPv4Address(trimmed) {
+            return .invalidIPAddress(trimmed)
+        }
+
+        if trimmed.contains(":") {
+            return .invalidIPAddress(trimmed)
+        }
+
         // Check if it's a valid hostname
         if isValidHostname(trimmed) {
             return nil
         }
 
-        // If none of the above, it's invalid
-        if trimmed.contains(".") && !isValidIPv4(trimmed) {
-            return .invalidIPAddress(trimmed)
-        } else {
-            return .invalidHostname(trimmed)
-        }
+        return .invalidHostname(trimmed)
     }
 
     /// Validates a port number
@@ -222,10 +233,13 @@ public final class ConfigurationValidator {
         return nil
     }
 
-    // MARK: - Private Validation Helpers
+    /// Validates whether a string is a well-formed IPv4 address in dotted-quad notation.
+    /// - Parameters:
+    ///   - string: The candidate IPv4 address.
+    /// - Returns: `true` if `string` consists of exactly four decimal octets (0–255) separated by dots and no octet has leading zeros (except the single character `"0"`); `false` otherwise.
 
     private static func isValidIPv4(_ string: String) -> Bool {
-        let parts = string.split(separator: ".")
+        let parts = string.split(separator: ".", omittingEmptySubsequences: false)
         guard parts.count == 4 else { return false }
 
         return parts.allSatisfy { part in
@@ -235,24 +249,70 @@ public final class ConfigurationValidator {
         }
     }
 
+    /// Determines whether a string is a syntactically valid IPv6 address.
+    /// 
+    /// Accepts both full and compressed IPv6 forms (e.g., containing `::`) and rejects inputs that do not conform to IPv6 structural rules.
+    /// - Parameter string: The input string to validate as an IPv6 address.
+    /// - Returns: `true` if the input is a valid IPv6 address, `false` otherwise.
     private static func isValidIPv6(_ string: String) -> Bool {
+        guard string.contains(":") else { return false }
+
+        #if canImport(Darwin) || canImport(Glibc)
+        var address = in6_addr()
+        return string.withCString { inet_pton(AF_INET6, $0, &address) == 1 }
+        #else
         // Basic IPv6 validation - accepts standard and compressed formats
-        let parts = string.split(separator: ":")
+        guard !string.contains(":::") else { return false }
+        let parts = string.split(separator: ":", omittingEmptySubsequences: false)
         guard parts.count >= 3 && parts.count <= 8 else { return false }
 
         // Check for double colon (compression)
         let doubleColonCount = string.components(separatedBy: "::").count - 1
         guard doubleColonCount <= 1 else { return false }
 
-        // Validate each part is valid hex (0-FFFF)
-        let hexCharacterSet = CharacterSet(charactersIn: "0123456789ABCDEFabcdef")
-        return parts.allSatisfy { part in
-            if part.isEmpty { return true } // Empty parts are ok in compressed format
-            guard part.count <= 4 else { return false }
-            return part.rangeOfCharacter(from: hexCharacterSet.inverted) == nil
+        let explicitParts: [String]
+        if doubleColonCount == 0 {
+            guard !parts.contains(where: { $0.isEmpty }) else { return false }
+            explicitParts = parts.map(String.init)
+        } else {
+            let sides = string.components(separatedBy: "::")
+            let leftParts = sides[0].isEmpty ? [] : sides[0].split(separator: ":", omittingEmptySubsequences: false)
+            let rightParts = sides[1].isEmpty ? [] : sides[1].split(separator: ":", omittingEmptySubsequences: false)
+            guard !leftParts.contains(where: { $0.isEmpty }),
+                  !rightParts.contains(where: { $0.isEmpty }),
+                  leftParts.count + rightParts.count < 8 else { return false }
+            explicitParts = (leftParts + rightParts).map(String.init)
         }
+
+        var hextetCount = 0
+        for (index, part) in explicitParts.enumerated() {
+            if part.contains(".") {
+                guard index == explicitParts.indices.last,
+                      isValidIPv4(part) else { return false }
+                hextetCount += 2
+            } else {
+                guard part.count <= 4 else { return false }
+                let hexCharacterSet = CharacterSet(charactersIn: "0123456789ABCDEFabcdef")
+                guard part.rangeOfCharacter(from: hexCharacterSet.inverted) == nil else { return false }
+                hextetCount += 1
+            }
+        }
+
+        return doubleColonCount == 0 ? hextetCount == 8 : hextetCount < 8
+        #endif
     }
 
+    /// Checks if a string resembles an IPv4 dotted-decimal address by consisting of multiple numeric dot-separated segments.
+    /// - Parameter string: The input string to inspect.
+    /// - Returns: `true` if the string contains more than one dot-separated segment and every segment is non-empty and contains only digits, `false` otherwise.
+    private static func looksLikeIPv4Address(_ string: String) -> Bool {
+        let parts = string.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count > 1 else { return false }
+        return parts.allSatisfy { !$0.isEmpty && $0.allSatisfy { $0.isNumber } }
+    }
+
+    /// Validates whether a string is a syntactically valid hostname according to RFC 1123.
+    /// - Returns: `true` if the string is a valid hostname: total length 1–253 characters, dot-separated labels each 1–63 characters long, each label starts and ends with an alphanumeric character and may contain hyphens in the middle; `false` otherwise.
     private static func isValidHostname(_ string: String) -> Bool {
         // Hostname validation according to RFC 1123
         // - Can contain alphanumeric characters and hyphens
@@ -260,9 +320,10 @@ public final class ConfigurationValidator {
         // - Total length must not exceed 253 characters
         // - Labels cannot start or end with hyphens
 
-        guard !string.isEmpty && string.count <= 253 else { return false }
+        let normalized = string.hasSuffix(".") ? String(string.dropLast()) : string
+        guard !normalized.isEmpty && normalized.count <= 253 else { return false }
 
-        let labels = string.split(separator: ".")
+        let labels = normalized.split(separator: ".", omittingEmptySubsequences: false)
         guard !labels.isEmpty else { return false }
 
         let labelPattern = "^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$"

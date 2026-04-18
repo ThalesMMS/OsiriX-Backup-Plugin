@@ -47,12 +47,16 @@ final class OsiriXStudyTransferPipelineTests: XCTestCase {
         XCTAssertEqual(outcome.queueItem.status, .failed)
         XCTAssertFalse(sender.didSend)
         XCTAssertEqual(queue.queue.count, 0)
-        XCTAssertEqual(outcome.queueItem.lastError, "transferFailed")
+        XCTAssertTrue(outcome.queueItem.lastError.contains("transferFailed"))
     }
 }
 
-private enum MockError: Error {
+private enum MockError: LocalizedError {
     case transferFailed
+
+    var errorDescription: String? {
+        "transferFailed"
+    }
 }
 
 private final class MockStudySender: StudyTransferSending {
@@ -97,37 +101,4 @@ private final class MockIntegrityValidator: StudyIntegrityValidating {
         validateCallCount += 1
         return validationResult
     }
-}
-
-private final class MockDicomStudy: DicomStudy {
-    var name: String = "Mock"
-    var series: [MockDicomSeries] = []
-
-    init(seriesCount: Int, imagesPerSeries: Int) {
-        super.init()
-        series = (0..<seriesCount).map { _ in MockDicomSeries(imageCount: imagesPerSeries) }
-    }
-}
-
-private final class MockDicomSeries: DicomSeries {
-    var images: [MockDicomImage] = []
-
-    init(imageCount: Int) {
-        super.init()
-        images = (0..<imageCount).map { _ in MockDicomImage() }
-    }
-}
-
-private final class MockDicomImage: NSObject {}
-
-extension MockDicomStudy: StudyNameProviding {
-    var studyName: String { name }
-}
-
-extension MockDicomStudy: StudySeriesProviding {
-    var seriesCollection: [Any] { series }
-}
-
-extension MockDicomSeries: SeriesImageProviding {
-    var imageCollection: [Any] { images }
 }

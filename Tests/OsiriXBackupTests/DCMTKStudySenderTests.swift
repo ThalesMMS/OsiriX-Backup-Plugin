@@ -2,291 +2,196 @@ import XCTest
 @testable import OsiriXBackupPlugin
 
 final class DCMTKStudySenderTests: XCTestCase {
+    private let storescuPath = "/mock/storescu"
 
-    // MARK: - Mock Classes
-
-    class MockStorescuLocator: StorescuLocator {
-        var resolveResult: String?
-        var resolveCallCount = 0
-
-        override func resolve() -> String? {
-            resolveCallCount += 1
-            return resolveResult
-        }
-
-        override func testExecutable(at path: String) -> Bool {
-            return path == "/mock/storescu"
-        }
+    private enum FixtureCreationError: Error {
+        case fileCreationFailed(String)
     }
 
-    class MockStorescuProcessRunner: StorescuProcessRunning {
-        var shouldSucceed = true
+    private final class MockTransferProcessRunner: StorescuProcessRunning {
+        var responses: [Result<String, Error>] = []
         var callCount = 0
+        var lastPath: String?
         var lastArguments: [String]?
 
         func run(path: String, arguments: [String]) throws -> String {
             callCount += 1
+            lastPath = path
             lastArguments = arguments
 
-            if !shouldSucceed {
-                throw StorescuProcessError.nonZeroExit(
-                    status: 1,
-                    reason: .exit,
-                    output: "Connection failed"
-                )
+            if !responses.isEmpty {
+                let result = responses.removeFirst()
+                switch result {
+                case .success(let output):
+                    return output
+                case .failure(let error):
+                    throw error
+                }
             }
 
             return "Success: Sent file"
         }
     }
 
-    class MockStudy: DicomStudy {
-        var mockStudyInstanceUID: String?
-        var mockSeries: [Any] = []
+    private var mockFileManager: MockStorescuFileManager!
+    private var locatorRunner: MockStorescuProcessRunner!
+    private var transferRunner: MockTransferProcessRunner!
+    private var sender: DCMTKStudySender!
+    private var tempDirectory: URL!
 
-        override var studyInstanceUID: String? {
-            return mockStudyInstanceUID
-        }
+    override func setUpWithError() throws {
+        try super.setUpWithError()
 
-        override func value(forKey key: String) -> Any? {
-            switch key {
-            case "studyInstanceUID":
-                return mockStudyInstanceUID
-            case "series":
-                return NSSet(array: mockSeries)
-            default:
-                return nil
-            }
-        }
-    }
+        mockFileManager = MockStorescuFileManager()
+        mockFileManager.existingPaths = [storescuPath]
 
-    class MockSeries: DicomSeries {
-        var mockImages: [Any] = []
+        locatorRunner = MockStorescuProcessRunner()
+        locatorRunner.validPaths = [storescuPath]
 
-        override func value(forKey key: String) -> Any? {
-            if key == "images" {
-                return NSSet(array: mockImages)
-            }
-            return nil
-        }
-    }
-
-    class MockImage: NSObject {
-        var completePath: String
-
-        init(path: String) {
-            self.completePath = path
-            super.init()
-        }
-
-        override func value(forKey key: String) -> Any? {
-            if key == "completePath" {
-                return completePath
-            }
-            return nil
-        }
-    }
-
-    // MARK: - Test Setup
-
-    var mockLocator: MockStorescuLocator!
-    var mockRunner: MockStorescuProcessRunner!
-    var sender: DCMTKStudySender!
-    var tempDirectory: URL!
-
-    override func setUp() {
-        super.setUp()
-
-        // Create mock locator with valid path
-        let env = StorescuLocator.Environment(
-            fileManager: .default,
-            processRunner: DefaultStorescuProcessRunner(),
-            candidatePaths: ["/mock/storescu"],
-            cachedPathProvider: { "/mock/storescu" },
-            updateCachedPath: { _ in },
-            bundledExecutablePath: { nil }
-        )
-        mockLocator = MockStorescuLocator(environment: env)
-        mockLocator.resolveResult = "/mock/storescu"
-
-        mockRunner = MockStorescuProcessRunner()
+        transferRunner = MockTransferProcessRunner()
         sender = DCMTKStudySender(
-            storescu: mockLocator,
+            storescu: makeStorescuLocator(),
             fileManager: .default,
-            processRunner: mockRunner
+            processRunner: transferRunner
         )
 
-        // Create temporary directory for test files
         tempDirectory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("DCMTKStudySenderTests_\(UUID().uuidString)")
-        try? FileManager.default.createDirectory(at: tempDirectory, withIntermediateDirectories: true)
+            .appendingPathComponent("DCMTKStudySenderTests_\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDirectory, withIntermediateDirectories: true)
     }
 
     override func tearDown() {
-        // Clean up temp directory
         try? FileManager.default.removeItem(at: tempDirectory)
+        tempDirectory = nil
+        sender = nil
+        transferRunner = nil
+        locatorRunner = nil
+        mockFileManager = nil
         super.tearDown()
     }
 
-    // MARK: - Tests
-
     func testStorescuNotFound() {
-        mockLocator.resolveResult = nil
-
-        let study = MockStudy()
-        study.mockStudyInstanceUID = "1.2.3.4.5"
-
-        let item = OsiriXTransferQueueItem()
-        let destination = StudyTransferDestination(
-            host: "192.168.1.100",
-            port: 104,
-            callingAE: "OSIRIX",
-            calledAE: "PACS"
+        mockFileManager.existingPaths = []
+        locatorRunner.validPaths = []
+        sender = DCMTKStudySender(
+            storescu: makeStorescuLocator(),
+            fileManager: .default,
+            processRunner: transferRunner
         )
 
-        XCTAssertThrowsError(try sender.sendStudy(study, using: item, destination: destination)) { error in
-            if let studyError = error as? StudyTransferError,
-               case .storescuNotFound = studyError {
-                // Expected error
-            } else {
-                XCTFail("Expected StorescuNotFound error, got \(error)")
+        let study = MockDicomStudy(uid: "1.2.3.4.5", series: [])
+
+        XCTAssertThrowsError(try sender.sendStudy(
+            study,
+            using: OsiriXTransferQueueItem(),
+            destination: makeDestination()
+        )) { error in
+            guard case StudyTransferError.storescuNotFound = error else {
+                XCTFail("Expected storescuNotFound, got \(error)")
+                return
             }
         }
     }
 
     func testNoImagesToTransfer() {
-        let study = MockStudy()
-        study.mockStudyInstanceUID = "1.2.3.4.5"
-        study.mockSeries = [] // No series
+        let study = MockDicomStudy(uid: "1.2.3.4.5", series: [])
 
-        let item = OsiriXTransferQueueItem()
-        let destination = StudyTransferDestination(
-            host: "192.168.1.100",
-            port: 104,
-            callingAE: "OSIRIX",
-            calledAE: "PACS"
-        )
-
-        XCTAssertThrowsError(try sender.sendStudy(study, using: item, destination: destination)) { error in
-            if let studyError = error as? StudyTransferError,
-               case .noImagesToTransfer = studyError {
-                // Expected error
-            } else {
-                XCTFail("Expected NoImagesToTransfer error, got \(error)")
+        XCTAssertThrowsError(try sender.sendStudy(
+            study,
+            using: OsiriXTransferQueueItem(),
+            destination: makeDestination()
+        )) { error in
+            guard case StudyTransferError.noImagesToTransfer = error else {
+                XCTFail("Expected noImagesToTransfer, got \(error)")
+                return
             }
         }
     }
 
     func testSuccessfulTransfer() throws {
-        // Create mock study with images
-        let imagePath = tempDirectory.appendingPathComponent("test.dcm").path
-        FileManager.default.createFile(atPath: imagePath, contents: Data("test".utf8))
-
-        let image = MockImage(path: imagePath)
-        let series = MockSeries()
-        series.mockImages = [image]
-
-        let study = MockStudy()
-        study.mockStudyInstanceUID = "1.2.3.4.5"
-        study.mockSeries = [series]
-
+        let study = try makeStudy(imageNames: ["image-1.dcm"])
         let item = OsiriXTransferQueueItem()
-        let destination = StudyTransferDestination(
-            host: "192.168.1.100",
-            port: 104,
-            callingAE: "OSIRIX",
-            calledAE: "PACS"
-        )
-
-        mockRunner.shouldSucceed = true
+        let destination = makeDestination()
+        let filePath = tempDirectory.appendingPathComponent("image-1.dcm").path
 
         let metrics = try sender.sendStudy(study, using: item, destination: destination)
 
         XCTAssertEqual(metrics.totalImages, 1)
         XCTAssertEqual(metrics.transferredImages, 1)
-        XCTAssertEqual(mockRunner.callCount, 1)
-
-        // Verify correct arguments were passed
-        XCTAssertNotNil(mockRunner.lastArguments)
-        XCTAssertTrue(mockRunner.lastArguments!.contains("-aet"))
-        XCTAssertTrue(mockRunner.lastArguments!.contains("OSIRIX"))
-        XCTAssertTrue(mockRunner.lastArguments!.contains("-aec"))
-        XCTAssertTrue(mockRunner.lastArguments!.contains("PACS"))
-        XCTAssertTrue(mockRunner.lastArguments!.contains("192.168.1.100"))
-        XCTAssertTrue(mockRunner.lastArguments!.contains("104"))
+        XCTAssertEqual(item.totalImages, 1)
+        XCTAssertEqual(item.transferredImages, 1)
+        XCTAssertEqual(transferRunner.callCount, 1)
+        XCTAssertEqual(transferRunner.lastPath, storescuPath)
+        XCTAssertEqual(transferRunner.lastArguments, [
+            "-v",
+            "-aet", destination.callingAE,
+            "-aec", destination.calledAE,
+            destination.host,
+            "\(destination.port)",
+            filePath
+        ])
     }
 
-    func testPartialTransferFailure() throws {
-        // Create multiple mock images
-        var images: [MockImage] = []
-        for i in 0..<3 {
-            let imagePath = tempDirectory.appendingPathComponent("test\(i).dcm").path
-            FileManager.default.createFile(atPath: imagePath, contents: Data("test\(i)".utf8))
-            images.append(MockImage(path: imagePath))
+    func testMissingImageFileFailsExportBeforeTransfer() throws {
+        let existingPath = tempDirectory.appendingPathComponent("existing.dcm").path
+        let missingPath = tempDirectory.appendingPathComponent("missing.dcm").path
+        guard FileManager.default.createFile(atPath: existingPath, contents: Data("existing".utf8)) else {
+            XCTFail("Failed to create existing DICOM fixture at \(existingPath)")
+            return
         }
-
-        let series = MockSeries()
-        series.mockImages = images
-
-        let study = MockStudy()
-        study.mockStudyInstanceUID = "1.2.3.4.5"
-        study.mockSeries = [series]
-
+        let study = MockDicomStudy(series: [
+            MockDicomSeries(images: [
+                MockDicomImage(uid: "existing", completePath: existingPath),
+                MockDicomImage(uid: "missing", completePath: missingPath)
+            ])
+        ])
         let item = OsiriXTransferQueueItem()
-        let destination = StudyTransferDestination(
-            host: "192.168.1.100",
-            port: 104,
-            callingAE: "OSIRIX",
-            calledAE: "PACS"
-        )
 
-        // Fail after first image
-        var callNumber = 0
-        mockRunner.shouldSucceed = true
-        let originalRun = mockRunner.run
-        mockRunner.run = { path, args in
-            callNumber += 1
-            if callNumber > 1 {
-                throw StorescuProcessError.nonZeroExit(status: 1, reason: .exit, output: "Failed")
+        XCTAssertThrowsError(try sender.sendStudy(study, using: item, destination: makeDestination())) { error in
+            guard case let StudyTransferError.studyExportFailed(reason) = error else {
+                XCTFail("Expected studyExportFailed, got \(error)")
+                return
             }
-            return try originalRun(path, args)
+
+            XCTAssertTrue(reason.contains("Arquivo DICOM não encontrado"))
+        }
+        XCTAssertEqual(transferRunner.callCount, 0)
+        XCTAssertEqual(item.totalImages, 2)
+        XCTAssertEqual(item.transferredImages, 0)
+    }
+
+    func testPartialTransferFailureReportsTransferredImageCount() throws {
+        let study = try makeStudy(imageNames: ["a.dcm", "b.dcm", "c.dcm"])
+        let item = OsiriXTransferQueueItem()
+        transferRunner.responses = [
+            .success("ok"),
+            .failure(StorescuProcessError.nonZeroExit(status: 1, reason: .exit, output: "failed")),
+            .failure(StorescuProcessError.nonZeroExit(status: 1, reason: .exit, output: "failed"))
+        ]
+
+        XCTAssertThrowsError(try sender.sendStudy(study, using: item, destination: makeDestination())) { error in
+            guard case let StudyTransferError.partialTransfer(transferred, total) = error else {
+                XCTFail("Expected partialTransfer, got \(error)")
+                return
+            }
+
+            XCTAssertEqual(transferred, 1)
+            XCTAssertEqual(total, 3)
         }
 
-        XCTAssertThrowsError(try sender.sendStudy(study, using: item, destination: destination)) { error in
-            if let studyError = error as? StudyTransferError,
-               case .partialTransfer(let transferred, let total) = studyError {
-                XCTAssertEqual(transferred, 1)
-                XCTAssertEqual(total, 3)
-            } else {
-                XCTFail("Expected PartialTransfer error, got \(error)")
-            }
-        }
+        XCTAssertEqual(item.totalImages, 3)
+        XCTAssertEqual(item.transferredImages, 1)
+        XCTAssertEqual(transferRunner.callCount, 3)
     }
 
     func testItemProgressUpdates() throws {
-        let imagePath = tempDirectory.appendingPathComponent("test.dcm").path
-        FileManager.default.createFile(atPath: imagePath, contents: Data("test".utf8))
-
-        let image = MockImage(path: imagePath)
-        let series = MockSeries()
-        series.mockImages = [image]
-
-        let study = MockStudy()
-        study.mockStudyInstanceUID = "1.2.3.4.5"
-        study.mockSeries = [series]
-
+        let study = try makeStudy(imageNames: ["image-1.dcm"])
         let item = OsiriXTransferQueueItem()
+
         XCTAssertEqual(item.totalImages, 0)
         XCTAssertEqual(item.transferredImages, 0)
 
-        let destination = StudyTransferDestination(
-            host: "192.168.1.100",
-            port: 104,
-            callingAE: "OSIRIX",
-            calledAE: "PACS"
-        )
-
-        _ = try sender.sendStudy(study, using: item, destination: destination)
+        _ = try sender.sendStudy(study, using: item, destination: makeDestination())
 
         XCTAssertEqual(item.totalImages, 1)
         XCTAssertEqual(item.transferredImages, 1)
@@ -296,127 +201,134 @@ final class DCMTKStudySenderTests: XCTestCase {
         let error = StudyTransferError.storescuNotFound
         XCTAssertNotNil(error.errorDescription)
         XCTAssertNotNil(error.recoverySuggestion)
-        XCTAssertTrue(error.errorDescription!.contains("storescu"))
-        XCTAssertTrue(error.recoverySuggestion!.contains("DCMTK"))
+        XCTAssertTrue(error.errorDescription?.contains("storescu") == true)
+        XCTAssertTrue(error.recoverySuggestion?.contains("DCMTK") == true)
 
         let noImagesError = StudyTransferError.noImagesToTransfer
         XCTAssertNotNil(noImagesError.errorDescription)
         XCTAssertNotNil(noImagesError.recoverySuggestion)
     }
+
+    private func makeStorescuLocator() -> StorescuLocator {
+        StorescuLocator(environment: StorescuLocator.Environment(
+            fileManager: mockFileManager,
+            processRunner: locatorRunner,
+            candidatePaths: [storescuPath],
+            cachedPathProvider: { nil },
+            updateCachedPath: { _ in },
+            bundledExecutablePath: { nil }
+        ))
+    }
+
+    private func makeDestination() -> StudyTransferDestination {
+        StudyTransferDestination(
+            host: "192.168.1.100",
+            port: 104,
+            callingAE: "OSIRIX",
+            calledAE: "PACS"
+        )
+    }
+
+    private func makeStudy(imageNames: [String]) throws -> MockDicomStudy {
+        let images = try imageNames.map { imageName in
+            let path = tempDirectory.appendingPathComponent(imageName).path
+            guard FileManager.default.createFile(atPath: path, contents: Data(imageName.utf8)) else {
+                XCTFail("Failed to create DICOM fixture at \(path)")
+                throw FixtureCreationError.fileCreationFailed(path)
+            }
+            return MockDicomImage(uid: imageName, completePath: path)
+        }
+
+        let series = MockDicomSeries(uid: "series-1", modality: "CT", images: images)
+        return MockDicomStudy(uid: "1.2.3.4.5", name: "Chest CT", modality: "CT", date: Date(), series: [series])
+    }
 }
 
-// MARK: - StorescuLocator Tests
-
 final class StorescuLocatorTests: XCTestCase {
-
-    class MockFileManager: FileManager {
-        var existingPaths: Set<String> = []
-
-        override func isExecutableFile(atPath path: String) -> Bool {
-            return existingPaths.contains(path)
-        }
-    }
-
-    class MockProcessRunner: StorescuProcessRunning {
-        var validPaths: Set<String> = []
-
-        func run(path: String, arguments: [String]) throws -> String {
-            if validPaths.contains(path) {
-                return "storescu: DCMTK 3.6.7"
-            }
-            throw StorescuProcessError.nonZeroExit(status: 1, reason: .exit, output: "")
-        }
-    }
-
     func testResolveFindsValidExecutable() {
-        let mockFileManager = MockFileManager()
+        let mockFileManager = MockStorescuFileManager()
         mockFileManager.existingPaths = ["/opt/homebrew/bin/storescu"]
 
-        let mockRunner = MockProcessRunner()
+        let mockRunner = MockStorescuProcessRunner()
         mockRunner.validPaths = ["/opt/homebrew/bin/storescu"]
 
         var cachedPath: String?
-        let environment = StorescuLocator.Environment(
+        let locator = StorescuLocator(environment: StorescuLocator.Environment(
             fileManager: mockFileManager,
             processRunner: mockRunner,
             candidatePaths: ["/opt/homebrew/bin/storescu", "/usr/local/bin/storescu"],
             cachedPathProvider: { cachedPath },
             updateCachedPath: { cachedPath = $0 },
             bundledExecutablePath: { nil }
-        )
+        ))
 
-        let locator = StorescuLocator(environment: environment)
-        let result = locator.resolve()
-
-        XCTAssertEqual(result, "/opt/homebrew/bin/storescu")
+        XCTAssertEqual(locator.resolve(), "/opt/homebrew/bin/storescu")
         XCTAssertEqual(cachedPath, "/opt/homebrew/bin/storescu")
+        XCTAssertEqual(mockRunner.callCount, 1)
+        XCTAssertEqual(mockRunner.lastPath, "/opt/homebrew/bin/storescu")
+        XCTAssertEqual(mockRunner.lastArguments, ["--version"])
     }
 
     func testResolveReturnsNilWhenNotFound() {
-        let mockFileManager = MockFileManager()
-        let mockRunner = MockProcessRunner()
+        let mockFileManager = MockStorescuFileManager()
+        let mockRunner = MockStorescuProcessRunner()
 
-        let environment = StorescuLocator.Environment(
+        let locator = StorescuLocator(environment: StorescuLocator.Environment(
             fileManager: mockFileManager,
             processRunner: mockRunner,
             candidatePaths: ["/nonexistent/storescu"],
             cachedPathProvider: { nil },
             updateCachedPath: { _ in },
             bundledExecutablePath: { nil }
-        )
+        ))
 
-        let locator = StorescuLocator(environment: environment)
-        let result = locator.resolve()
-
-        XCTAssertNil(result)
+        XCTAssertNil(locator.resolve())
+        XCTAssertEqual(mockRunner.callCount, 0)
     }
 
     func testResolveUsesCachedPath() {
-        let mockFileManager = MockFileManager()
+        let mockFileManager = MockStorescuFileManager()
         mockFileManager.existingPaths = ["/cached/storescu"]
 
-        let mockRunner = MockProcessRunner()
+        let mockRunner = MockStorescuProcessRunner()
         mockRunner.validPaths = ["/cached/storescu"]
 
-        let environment = StorescuLocator.Environment(
+        let locator = StorescuLocator(environment: StorescuLocator.Environment(
             fileManager: mockFileManager,
             processRunner: mockRunner,
             candidatePaths: ["/other/storescu"],
             cachedPathProvider: { "/cached/storescu" },
             updateCachedPath: { _ in },
             bundledExecutablePath: { nil }
-        )
+        ))
 
-        let locator = StorescuLocator(environment: environment)
-        let result = locator.resolve()
-
-        XCTAssertEqual(result, "/cached/storescu")
+        XCTAssertEqual(locator.resolve(), "/cached/storescu")
+        XCTAssertEqual(mockRunner.callCount, 1)
+        XCTAssertEqual(mockRunner.lastPath, "/cached/storescu")
+        XCTAssertEqual(mockRunner.lastArguments, ["--version"])
     }
 
     func testResolvePrioritizesBundledExecutable() {
-        let mockFileManager = MockFileManager()
-        mockFileManager.existingPaths = [
-            "/bundled/storescu",
-            "/opt/homebrew/bin/storescu"
-        ]
+        let mockFileManager = MockStorescuFileManager()
+        mockFileManager.existingPaths = ["/bundled/storescu", "/opt/homebrew/bin/storescu"]
 
-        let mockRunner = MockProcessRunner()
-        mockRunner.validPaths = mockFileManager.existingPaths
+        let mockRunner = MockStorescuProcessRunner()
+        mockRunner.validPaths = ["/bundled/storescu", "/opt/homebrew/bin/storescu"]
 
         var updatedPath: String?
-        let environment = StorescuLocator.Environment(
+        let locator = StorescuLocator(environment: StorescuLocator.Environment(
             fileManager: mockFileManager,
             processRunner: mockRunner,
             candidatePaths: ["/opt/homebrew/bin/storescu"],
             cachedPathProvider: { nil },
             updateCachedPath: { updatedPath = $0 },
             bundledExecutablePath: { "/bundled/storescu" }
-        )
+        ))
 
-        let locator = StorescuLocator(environment: environment)
-        let result = locator.resolve()
-
-        XCTAssertEqual(result, "/bundled/storescu")
+        XCTAssertEqual(locator.resolve(), "/bundled/storescu")
         XCTAssertEqual(updatedPath, "/bundled/storescu")
+        XCTAssertEqual(mockRunner.callCount, 1)
+        XCTAssertEqual(mockRunner.lastPath, "/bundled/storescu")
+        XCTAssertEqual(mockRunner.lastArguments, ["--version"])
     }
 }

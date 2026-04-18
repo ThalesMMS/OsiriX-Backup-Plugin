@@ -16,7 +16,7 @@ An advanced backup plugin for OsiriX that automates sending DICOM studies to rem
 - `Resources/Info.plist` – OsiriX plugin metadata (bundle identifiers, menu registration)
 - `Resources/Settings.xib` – Interface Builder resource for the configuration window (used by both ObjC and Swift entry points)
 - `Scripts/` – Repository automation helpers (code collection and listing tools)
-- `docs/` – Generated reference material, including `all_project_code.txt`
+- `Docs/` – Supplementary documentation: `MigrationNotes.md`, `ObjectiveCArchitecture.md`, and `TestPlans.md`
 - `OsiriXTestPlugin.xcodeproj` – Xcode project targeting the OsiriX plugin SDK
 
 ## Swift Architecture Overview
@@ -47,6 +47,20 @@ The Swift package now serves as the canonical source for both macOS builds and c
 - Access to a DICOM destination (AE Title, host, port) for backup testing
 - Optional: Compression framework (`Compression.framework`) for manifest persistence optimisations
 
+## Fresh-Clone Framework Setup
+
+`OsiriXAPI.framework` is not bundled in this repository. On a new machine, copy it from an installed OsiriX application or from the OsiriX plugin SDK distribution. Common app-bundle locations include:
+
+- `/Applications/OsiriX.app/Contents/Frameworks/OsiriXAPI.framework`
+- `/Applications/OsiriX MD.app/Contents/Frameworks/OsiriXAPI.framework`
+- `/Applications/Horos.app/Contents/Frameworks/OsiriXAPI.framework`
+
+If the framework is not in one of those paths, inspect the installed OsiriX app bundle's `Contents/Frameworks/` directory for `OsiriXAPI.framework`.
+
+Place `OsiriXAPI.framework` at the project root, beside `Package.swift` and `Sources/`. The Xcode project already sets `FRAMEWORK_SEARCH_PATHS` to `$(PROJECT_DIR)`, so no build setting changes are required when the framework is in that location.
+
+After the framework is present, Xcode should resolve it automatically. If it still appears missing, re-add `OsiriXAPI.framework` from the project root through the target's *Frameworks and Libraries* section.
+
 ## Building the Plugin
 1. Open `OsiriXTestPlugin.xcodeproj` in Xcode.
 2. Select the desired scheme (e.g., `OsiriXTestPlugin`).
@@ -55,7 +69,9 @@ The Swift package now serves as the canonical source for both macOS builds and c
 5. Copy the built bundle into OsiriX’s plugin directory, for example:
    - `~/Library/Application Support/OsiriX/Plugins`
    - `/Applications/OsiriX MD.app/Contents/PlugIns`
-6. Relaunch OsiriX; the plugin registers menu items defined in `Info.plist` under *Iniciar Backup DICOM* and *Configurações de Backup*.
+6. Relaunch OsiriX.
+
+After a successful install, the *Plugins* menu should include *Iniciar Backup DICOM* and *Configurações de Backup*. Selecting *Configurações de Backup* should open the configuration window titled *Configuração de Backup DICOM*.
 
 ## Configuration Workflow
 
@@ -111,7 +127,7 @@ Pausing or stopping allows in-flight transfers to finish gracefully while new on
 - **Access denied to destination** – Confirm TLS certificates and credentials in `OsiriXBackupDestination.authenticationCredentials` are populated if the PACS requires authentication.
 
 ## Development Tips
-- The plugin targets the OsiriX SDK: add the framework to Xcode’s *Frameworks and Libraries* section if missing.
+- The plugin targets the OsiriX SDK; see *Fresh-Clone Framework Setup* above for `OsiriXAPI.framework` placement and resolution steps.
 - Update `Info.plist` to localize menu titles or expose additional configuration commands.
 - The Swift controller loads `Settings.xib`, so customising it updates the plugin UI without additional wiring.
 - When adding new modules, register them in `initializeAdvancedFeatures` within `OsiriXBackup.swift` to ensure state is prepared during plugin initialization.
@@ -125,4 +141,3 @@ Pausing or stopping allows in-flight transfers to finish gracefully while new on
 ## License
 
 This project is released under the [MIT License](LICENSE).
-

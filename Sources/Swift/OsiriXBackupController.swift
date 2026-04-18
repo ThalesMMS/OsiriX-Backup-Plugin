@@ -4,91 +4,8 @@ import OsiriXAPI
 
 private let maxSimultaneousTransfers = 2
 
-/// Swift controller responsible for orchestrating the OsiriX backup workflow.
-/// It mirrors the responsibilities of the legacy Objective-C `OsiriXBackup` class
-/// while leveraging modern Swift concurrency primitives.
-private struct PendingStudy {
-    let objectID: NSManagedObjectID
-    let studyUID: String
-}
-
 final class OsiriXBackupController: NSObject {
-    // MARK: - Public API
-
-    init(
-        pluginFilter: PluginFilter,
-        transferPipeline: OsiriXStudyTransferPipeline? = nil
-    ) {
-        self.pluginFilter = pluginFilter
-
-        // Create transfer pipeline with real DCMTK sender if not provided
-        if let transferPipeline {
-            self.transferPipeline = transferPipeline
-        } else {
-            // Will be initialized after super.init() to access self
-            self.transferPipeline = OsiriXStudyTransferPipeline()
-        }
-
-        super.init()
-
-        // Initialize with real DCMTK sender if no custom pipeline was provided
-        if transferPipeline == nil {
-            self.transferPipeline = createDefaultTransferPipeline()
-        }
-    }
-
-    private func createDefaultTransferPipeline() -> OsiriXStudyTransferPipeline {
-        let sender = DCMTKStudySender(storescu: storescuLocator)
-        return OsiriXStudyTransferPipeline(
-            queue: OsiriXTransferQueue(),
-            sender: sender,
-            integrityValidator: DefaultStudyIntegrityValidator()
-        )
-    }
-
-    deinit {
-        stopTimer()
-    }
-
-    func initializePlugin() {
-        workerQueue.async { [weak self] in
-            guard let self else { return }
-            self.updateState { state in
-                state.pendingStudies.removeAll()
-                state.activeTransfers.removeAll()
-                state.retryCounts.removeAll()
-                state.completedCount = 0
-                state.totalStudyCount = 0
-                state.hadTransferFailures = false
-                state.isBackupRunning = false
-                state.isBackupPaused = false
-            }
-        }
-        loadSettings()
-        ensureWindowLoaded()
-        NSLog("[OsiriXBackupController] Swift backup controller initialized")
-    }
-
-    func handleMenuSelection(_ menuName: String?) {
-        guard let menuName = menuName else { return }
-        ensureWindowLoaded()
-
-        switch menuName {
-        case "Iniciar Backup DICOM":
-            configWindow?.makeKeyAndOrderFront(self)
-            startBackup(nil)
-        case "Configurações de Backup":
-            configWindow?.makeKeyAndOrderFront(self)
-        default:
-            break
-        }
-    }
-
-    // MARK: - Interface Builder Outlets
-
     @IBOutlet weak var configWindow: NSWindow?
-
-    // MARK: - Private UI Elements
 
     private weak var hostField: NSTextField?
     private weak var portField: NSTextField?
@@ -103,37 +20,36 @@ final class OsiriXBackupController: NSObject {
     private weak var stopBackupButton: NSButton?
     private weak var closeWindowButton: NSButton?
 
-    // MARK: - Plugin & State Management
-
     private weak var pluginFilter: PluginFilter?
     private let workerQueue = DispatchQueue(label: "com.osirix.backup.worker", qos: .userInitiated)
     private let transferQueue = DispatchQueue(label: "com.osirix.backup.transfer", qos: .userInitiated, attributes: .concurrent)
-    private let transferPipeline: OsiriXStudyTransferPipeline
+    private var transferPipeline: OsiriXStudyTransferPipeline
+    private let backupStateManager = BackupStateManager()
+    private let settingsManager = BackupSettingsManager()
+    private let settingsQueue = DispatchQueue(label: "com.osirix.backup.settings")
+    private let studyRepository = BackupStudyRepository()
 
     private var backupTimer: DispatchSourceTimer?
+    private var settings = BackupSettings()
+    private var activeBackupSettings: BackupSettings?
 
-    private struct BackupState {
-        var isBackupRunning = false
-        var isBackupPaused = false
-        var pendingStudies: [PendingStudy] = []
-        var activeTransfers: Set<String> = []
-        var retryCounts: [String: Int] = [:]
-        var totalStudyCount: Int = 0
-        var completedCount: Int = 0
-        var hadTransferFailures = false
+    init(
+        pluginFilter: PluginFilter,
+        transferPipeline: OsiriXStudyTransferPipeline? = nil
+    ) {
+        self.pluginFilter = pluginFilter
+        self.transferPipeline = transferPipeline ?? OsiriXStudyTransferPipeline()
+        super.init()
+
+        if transferPipeline == nil {
+            self.transferPipeline = createDefaultTransferPipeline()
+        }
     }
 
-    private let stateQueue = DispatchQueue(label: "com.osirix.backup.state")
-    private var state = BackupState()
+    deinit {
+        stopTimer()
+    }
 
-    private var hostAddress: String = ""
-    private var portNumber: Int = 104
-    private var aeDestination: String = ""
-    private var aeTitle: String = ""
-    private var skipVerification = false
-    private var useSimpleVerification = true
-    private var findscuPath: String?
-    private var storescuPath: String?
     private lazy var findscuLocator: FindscuLocator = {
         let environment = FindscuLocator.Environment(
             fileManager: FileManager.default,
@@ -144,17 +60,21 @@ final class OsiriXBackupController: NSObject {
                 "/opt/dcmtk/bin/findscu",
                 "/usr/bin/findscu"
             ],
-            cachedPathProvider: { [weak self] in self?.findscuPath },
+            cachedPathProvider: { [weak self] in
+                guard let self else { return nil }
+                return self.readSettings().findscuPath
+            },
             updateCachedPath: { [weak self] path in
-                self?.findscuPath = path
                 guard let self else { return }
-                if let path {
-                    self.defaults.set(path, forKey: "OsiriXBackupFindscuPath")
-                } else {
-                    self.defaults.removeObject(forKey: "OsiriXBackupFindscuPath")
+                self.updateSettings {
+                    $0.findscuPath = path
+                    self.settingsManager.updateFindscuPath(path)
                 }
             },
-            bundledExecutablePath: { [weak self] in self?.bundledFindscuPath() }
+            bundledExecutablePath: { [weak self] in
+                guard let self else { return nil }
+                return TransferHelpers.bundledFindscuPath(in: self.resourceBundle)
+            }
         )
         return FindscuLocator(environment: environment)
     }()
@@ -169,22 +89,24 @@ final class OsiriXBackupController: NSObject {
                 "/opt/dcmtk/bin/storescu",
                 "/usr/bin/storescu"
             ],
-            cachedPathProvider: { [weak self] in self?.storescuPath },
+            cachedPathProvider: { [weak self] in
+                guard let self else { return nil }
+                return self.readSettings().storescuPath
+            },
             updateCachedPath: { [weak self] path in
-                self?.storescuPath = path
                 guard let self else { return }
-                if let path {
-                    self.defaults.set(path, forKey: "OsiriXBackupStorescuPath")
-                } else {
-                    self.defaults.removeObject(forKey: "OsiriXBackupStorescuPath")
+                self.updateSettings {
+                    $0.storescuPath = path
+                    self.settingsManager.updateStorescuPath(path)
                 }
             },
-            bundledExecutablePath: { [weak self] in self?.bundledStorescuPath() }
+            bundledExecutablePath: { [weak self] in
+                guard let self else { return nil }
+                return TransferHelpers.bundledStorescuPath(in: self.resourceBundle)
+            }
         )
         return StorescuLocator(environment: environment)
     }()
-
-    private let defaults = UserDefaults.standard
 
     private var resourceBundle: Bundle {
         if let pluginFilter {
@@ -193,20 +115,102 @@ final class OsiriXBackupController: NSObject {
         return Bundle(for: OsiriXBackupController.self)
     }
 
-    // MARK: - User Actions
+    private var settingsBindings: BackupSettingsUIBindings {
+        BackupSettingsUIBindings(
+            hostField: hostField,
+            portField: portField,
+            aeDestinationField: aeDestinationField,
+            aeTitleField: aeTitleField,
+            skipVerificationCheckbox: skipVerificationCheckbox,
+            simpleVerificationCheckbox: simpleVerificationCheckbox
+        )
+    }
 
+    private var windowActions: BackupWindowActions {
+        BackupWindowActions(
+            start: #selector(startBackup(_:)),
+            pause: #selector(pauseBackup(_:)),
+            stop: #selector(stopBackup(_:)),
+            close: #selector(closeWindow(_:))
+        )
+    }
+
+    /// Resets the runtime backup state to defaults and ensures the configuration window is loaded.
+    /// 
+    /// This clears pending and active transfers, removes all retry counts, resets completed and total study counts, clears the failure flag, and sets running/paused flags to false. After updating state, it ensures the configuration window has been loaded.
+    func initializePlugin() {
+        workerQueue.async { [weak self] in
+            self?.updateState { state in
+                state.pendingStudies.removeAll()
+                state.activeTransfers.removeAll()
+                state.retryCounts.removeAll()
+                state.completedCount = 0
+                state.totalStudyCount = 0
+                state.hadTransferFailures = false
+                state.isBackupRunning = false
+                state.isBackupPaused = false
+            }
+        }
+
+        let loadWindow = { [weak self] in
+            self?.ensureWindowLoaded()
+        }
+        if Thread.isMainThread {
+            loadWindow()
+        } else {
+            DispatchQueue.main.async(execute: loadWindow)
+        }
+        NSLog("[OsiriXBackupController] Swift backup controller initialized")
+    }
+
+    /// Responds to a menu selection by presenting the backup configuration window and optionally starting a backup.
+    /// - Parameters:
+    ///   - menuName: The selected menu item's title. If `menuName` is `"Iniciar Backup DICOM"`, the configuration window is shown and a backup is started. If `menuName` is `"Configurações de Backup"`, the configuration window is shown. A `nil` value is ignored.
+    func handleMenuSelection(_ menuName: String?) {
+        guard let menuName else { return }
+        ensureWindowLoaded()
+
+        switch menuName {
+        case "Iniciar Backup DICOM":
+            configWindow?.makeKeyAndOrderFront(self)
+            startBackup(nil)
+        case "Configurações de Backup":
+            configWindow?.makeKeyAndOrderFront(self)
+        default:
+            break
+        }
+    }
+
+    /// Constructs a default transfer pipeline for sending studies.
+    /// 
+    /// The pipeline is configured with a new transfer queue, a `DCMTKStudySender` backed by `storescuLocator`,
+    /// and a `DefaultStudyIntegrityValidator`.
+    /// - Returns: An `OsiriXStudyTransferPipeline` ready for performing study transfers.
+    private func createDefaultTransferPipeline() -> OsiriXStudyTransferPipeline {
+        let sender = DCMTKStudySender(storescu: storescuLocator)
+        return OsiriXStudyTransferPipeline(
+            queue: OsiriXTransferQueue(),
+            sender: sender,
+            integrityValidator: DefaultStudyIntegrityValidator()
+        )
+    }
+
+    /// Starts a backup run using the current UI settings: validates configuration, resolves the `findscu` executable when verification is required, persists and snapshots active settings, initializes runtime backup state, loads pending studies, and begins the periodic transfer timer if there are studies to send; if no pending studies are found the backup is finalized immediately.
+    /// 
+    /// This action may return early without starting a run if validation fails, the required `findscu` executable cannot be resolved (an alert is presented), or a backup is already in progress.
     @IBAction func startBackup(_ sender: Any?) {
         ensureWindowLoaded()
         captureSettingsFromUI()
 
-        if !validateConfiguration() {
-            return
-        }
+        guard validateConfiguration() else { return }
 
-        if !skipVerification {
-            findscuPath = resolveFindscuPath()
-            guard findscuPath != nil else {
-                presentFindscuMissingAlert()
+        var settingsSnapshot = readSettings()
+        if !settingsSnapshot.skipVerification {
+            let findscuPath = resolveFindscuPath()
+            updateSettings { $0.findscuPath = findscuPath }
+            settingsSnapshot = readSettings()
+            guard settingsSnapshot.findscuPath != nil else {
+                settingsManager.presentFindscuMissingAlert()
                 return
             }
         }
@@ -224,32 +228,41 @@ final class OsiriXBackupController: NSObject {
         updateButtonsForRunningState()
         updateStatus("Preparando estudos para envio...")
         persistSettings()
+        setActiveBackupSettings(settingsSnapshot)
 
-        workerQueue.async { [weak self] in
+        Task { [weak self] in
             guard let self else { return }
 
-            let studies = self.fetchPendingStudies()
-            let hasPending = self.updateState { state in
-                state.pendingStudies = studies
-                state.totalStudyCount = studies.count
-                state.completedCount = 0
-                state.retryCounts.removeAll()
-                return !state.pendingStudies.isEmpty
-            }
+            let studies = await self.studyRepository.fetchPendingStudies()
+            self.workerQueue.async { [weak self] in
+                guard let self else { return }
 
-            DispatchQueue.main.async {
-                self.progressIndicator?.doubleValue = 0.0
-                self.progressIndicator?.maxValue = 100.0
-            }
+                let fetchOutcome = self.updateState { state -> (stillRunning: Bool, hasPending: Bool) in
+                    guard state.isBackupRunning else { return (false, false) }
+                    state.pendingStudies = studies
+                    state.totalStudyCount = studies.count
+                    state.completedCount = 0
+                    state.retryCounts.removeAll()
+                    return (true, !state.pendingStudies.isEmpty)
+                }
+                guard fetchOutcome.stillRunning else { return }
 
-            if !hasPending {
-                self.finishBackup(interrupted: false)
-            } else {
-                self.startTimer()
+                DispatchQueue.main.async {
+                    self.progressIndicator?.doubleValue = 0.0
+                    self.progressIndicator?.maxValue = 100.0
+                }
+
+                if fetchOutcome.hasPending {
+                    self.startTimer()
+                } else {
+                    self.finishBackup(interrupted: false)
+                }
             }
         }
     }
 
+    /// Toggles the pause/resume state of the currently running backup and updates the UI and status label.
+    /// - Note: If no backup is running, the method returns without side effects.
     @IBAction func pauseBackup(_ sender: Any?) {
         guard isBackupRunning() else { return }
 
@@ -258,6 +271,7 @@ final class OsiriXBackupController: NSObject {
             state.isBackupPaused.toggle()
             return state.isBackupPaused
         }
+
         updateButtonsForRunningState()
         updateStatus(isPaused ? "Backup pausado." : "Retomando backup...")
     }
@@ -270,289 +284,99 @@ final class OsiriXBackupController: NSObject {
         }
     }
 
+    /// Hides the backup configuration window if it is currently loaded.
     @IBAction func closeWindow(_ sender: Any?) {
         configWindow?.orderOut(sender)
     }
 
-    // MARK: - Window & UI Configuration
-
+    /// Ensures the configuration window and its UI bindings are available.
+    /// 
+    /// Attempts to load the "Settings" nib from the controller's resource bundle and configure the window; if nib loading fails, constructs the configuration window programmatically and applies its bindings. Persisted settings are applied only when the window is first created so existing field edits are not overwritten.
     private func ensureWindowLoaded() {
-        guard configWindow == nil else { return }
-
-        let bundle = resourceBundle
-        if bundle.loadNibNamed("Settings", owner: self, topLevelObjects: nil) {
-            configureWindowInterface()
-        } else {
-            NSLog("[OsiriXBackupController] Failed to load Settings.xib. Building window programmatically.")
-            buildWindowProgrammatically()
+        var didCreateWindow = false
+        if configWindow == nil {
+            let bundle = resourceBundle
+            if bundle.loadNibNamed("Settings", owner: self, topLevelObjects: nil) {
+                configureWindowInterface()
+            } else {
+                NSLog("[OsiriXBackupController] Failed to load Settings.xib. Building window programmatically.")
+                let built = BackupWindowBuilder.buildWindowProgrammatically(target: self, actions: windowActions)
+                configWindow = built.window
+                applyWindowBindings(built.bindings)
+            }
+            didCreateWindow = true
         }
-        loadSettings()
+
+        if didCreateWindow {
+            loadSettings()
+        }
     }
 
+    /// Ensures the configuration window exists, configures its title, size, and position, and applies UI bindings to this controller.
+    /// If the window has not been created yet, builds it programmatically and attaches the bindings; otherwise builds and applies the interface into the existing window.
     private func configureWindowInterface() {
         guard let window = configWindow else {
-            buildWindowProgrammatically()
+            let built = BackupWindowBuilder.buildWindowProgrammatically(target: self, actions: windowActions)
+            configWindow = built.window
+            applyWindowBindings(built.bindings)
             return
         }
 
         window.title = "Configuração de Backup DICOM"
         window.setContentSize(NSSize(width: 500, height: 400))
         window.center()
-
-        if let contentView = window.contentView {
-            contentView.subviews.forEach { $0.removeFromSuperview() }
-        }
-
-        buildInterface(in: window)
+        applyWindowBindings(BackupWindowBuilder.buildInterface(in: window, target: self, actions: windowActions))
     }
 
-    private func buildWindowProgrammatically() {
-        let windowRect = NSRect(x: 0, y: 0, width: 500, height: 400)
-        let window = NSWindow(contentRect: windowRect,
-                              styleMask: [.titled, .closable, .resizable],
-                              backing: .buffered,
-                              defer: false)
-        window.title = "Configuração de Backup DICOM"
-        window.center()
-        configWindow = window
-        buildInterface(in: window)
+    /// Assigns UI control references from the given `BackupWindowBindings` to the controller's outlet properties.
+    /// - Parameters:
+    ///   - bindings: A container of UI controls produced by the window builder; its values are stored into the controller's weak outlet properties.
+    private func applyWindowBindings(_ bindings: BackupWindowBindings) {
+        hostField = bindings.hostField
+        portField = bindings.portField
+        aeDestinationField = bindings.aeDestinationField
+        aeTitleField = bindings.aeTitleField
+        skipVerificationCheckbox = bindings.skipVerificationCheckbox
+        simpleVerificationCheckbox = bindings.simpleVerificationCheckbox
+        progressIndicator = bindings.progressIndicator
+        statusLabel = bindings.statusLabel
+        startBackupButton = bindings.startBackupButton
+        pauseBackupButton = bindings.pauseBackupButton
+        stopBackupButton = bindings.stopBackupButton
+        closeWindowButton = bindings.closeWindowButton
     }
 
-    private func buildInterface(in window: NSWindow) {
-        let contentView = window.contentView ?? NSView(frame: window.frame)
-        window.contentView = contentView
-
-        let labelWidth: CGFloat = 140
-        let fieldWidth: CGFloat = 320
-        let fieldHeight: CGFloat = 24
-        let baseX: CGFloat = 20
-        var currentY: CGFloat = 320
-        let spacing: CGFloat = 36
-
-        func makeLabel(_ title: String, _ y: CGFloat) -> NSTextField {
-            let label = NSTextField(frame: NSRect(x: baseX, y: y, width: labelWidth, height: fieldHeight))
-            label.stringValue = title
-            label.isBezeled = false
-            label.drawsBackground = false
-            label.isEditable = false
-            label.isSelectable = false
-            return label
-        }
-
-        // Host field
-        contentView.addSubview(makeLabel("Host:", currentY))
-        let hostField = NSTextField(frame: NSRect(x: baseX + labelWidth + 10, y: currentY, width: fieldWidth, height: fieldHeight))
-        contentView.addSubview(hostField)
-        self.hostField = hostField
-        currentY -= spacing
-
-        // Port field
-        contentView.addSubview(makeLabel("Porta:", currentY))
-        let portField = NSTextField(frame: NSRect(x: baseX + labelWidth + 10, y: currentY, width: fieldWidth, height: fieldHeight))
-        contentView.addSubview(portField)
-        self.portField = portField
-        currentY -= spacing
-
-        // AE Title field
-        contentView.addSubview(makeLabel("AE Title Local:", currentY))
-        let aeTitleField = NSTextField(frame: NSRect(x: baseX + labelWidth + 10, y: currentY, width: fieldWidth, height: fieldHeight))
-        contentView.addSubview(aeTitleField)
-        self.aeTitleField = aeTitleField
-        currentY -= spacing
-
-        // AE Destination field
-        contentView.addSubview(makeLabel("AE Destination:", currentY))
-        let aeDestinationField = NSTextField(frame: NSRect(x: baseX + labelWidth + 10, y: currentY, width: fieldWidth, height: fieldHeight))
-        contentView.addSubview(aeDestinationField)
-        self.aeDestinationField = aeDestinationField
-        currentY -= spacing
-
-        // Skip verification checkbox
-        let skipVerificationCheckbox = NSButton(frame: NSRect(x: baseX, y: currentY, width: fieldWidth + labelWidth, height: fieldHeight))
-        skipVerificationCheckbox.setButtonType(.switch)
-        skipVerificationCheckbox.title = "Pular verificação de existência"
-        contentView.addSubview(skipVerificationCheckbox)
-        self.skipVerificationCheckbox = skipVerificationCheckbox
-        currentY -= spacing
-
-        // Simple verification checkbox
-        let simpleVerificationCheckbox = NSButton(frame: NSRect(x: baseX, y: currentY, width: fieldWidth + labelWidth, height: fieldHeight))
-        simpleVerificationCheckbox.setButtonType(.switch)
-        simpleVerificationCheckbox.title = "Usar verificação simplificada (recomendado)"
-        contentView.addSubview(simpleVerificationCheckbox)
-        self.simpleVerificationCheckbox = simpleVerificationCheckbox
-        currentY -= spacing
-
-        // Status label
-        let statusLabel = NSTextField(frame: NSRect(x: baseX, y: currentY, width: fieldWidth + labelWidth, height: fieldHeight))
-        statusLabel.isBezeled = false
-        statusLabel.drawsBackground = false
-        statusLabel.isEditable = false
-        statusLabel.isSelectable = false
-        statusLabel.stringValue = "Status: aguardando"
-        contentView.addSubview(statusLabel)
-        self.statusLabel = statusLabel
-        currentY -= spacing
-
-        // Progress indicator
-        let progressIndicator = NSProgressIndicator(frame: NSRect(x: baseX, y: currentY, width: fieldWidth + labelWidth, height: 20))
-        progressIndicator.isIndeterminate = false
-        progressIndicator.minValue = 0
-        progressIndicator.maxValue = 100
-        progressIndicator.doubleValue = 0
-        contentView.addSubview(progressIndicator)
-        self.progressIndicator = progressIndicator
-
-        // Buttons
-        let buttonWidth: CGFloat = 130
-        let buttonHeight: CGFloat = 32
-        let buttonY: CGFloat = 20
-
-        let startButton = NSButton(frame: NSRect(x: baseX, y: buttonY, width: buttonWidth, height: buttonHeight))
-        startButton.title = "Iniciar Backup"
-        startButton.target = self
-        startButton.action = #selector(startBackup(_:))
-        contentView.addSubview(startButton)
-        self.startBackupButton = startButton
-
-        let pauseButton = NSButton(frame: NSRect(x: baseX + buttonWidth + 10, y: buttonY, width: buttonWidth, height: buttonHeight))
-        pauseButton.title = "Pausar"
-        pauseButton.target = self
-        pauseButton.action = #selector(pauseBackup(_:))
-        pauseButton.isEnabled = false
-        pauseButton.isHidden = true
-        contentView.addSubview(pauseButton)
-        self.pauseBackupButton = pauseButton
-
-        let stopButton = NSButton(frame: NSRect(x: baseX + 2 * (buttonWidth + 10), y: buttonY, width: buttonWidth, height: buttonHeight))
-        stopButton.title = "Parar"
-        stopButton.target = self
-        stopButton.action = #selector(stopBackup(_:))
-        stopButton.isEnabled = false
-        stopButton.isHidden = true
-        contentView.addSubview(stopButton)
-        self.stopBackupButton = stopButton
-
-        let closeButton = NSButton(frame: NSRect(x: baseX + buttonWidth + 10, y: buttonY, width: buttonWidth, height: buttonHeight))
-        closeButton.title = "Fechar"
-        closeButton.target = self
-        closeButton.action = #selector(closeWindow(_:))
-        closeButton.isHidden = true
-        contentView.addSubview(closeButton)
-        self.closeWindowButton = closeButton
-    }
-
-    // MARK: - Settings Management
-
+    /// Loads persisted backup settings from the settings manager, updates the controller's stored settings, and applies them to the UI bindings.
     private func loadSettings() {
-        hostAddress = defaults.string(forKey: "OsiriXBackupHostAddress") ?? "127.0.0.1"
-        portNumber = defaults.integer(forKey: "OsiriXBackupPortNumber")
-        if portNumber == 0 { portNumber = 104 }
-        aeDestination = defaults.string(forKey: "OsiriXBackupAEDestination") ?? "DESTINO"
-        aeTitle = defaults.string(forKey: "OsiriXBackupAETitle") ?? "OSIRIX"
-        findscuPath = defaults.string(forKey: "OsiriXBackupFindscuPath")
-        storescuPath = defaults.string(forKey: "OsiriXBackupStorescuPath")
-        skipVerification = defaults.bool(forKey: "OsiriXBackupSkipVerification")
-
-        if defaults.object(forKey: "OsiriXBackupUseSimpleVerification") == nil {
-            useSimpleVerification = true
-        } else {
-            useSimpleVerification = defaults.bool(forKey: "OsiriXBackupUseSimpleVerification")
-        }
-
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            self.hostField?.stringValue = self.hostAddress
-            self.portField?.stringValue = "\(self.portNumber)"
-            self.aeDestinationField?.stringValue = self.aeDestination
-            self.aeTitleField?.stringValue = self.aeTitle
-            self.skipVerificationCheckbox?.state = self.skipVerification ? .on : .off
-            self.simpleVerificationCheckbox?.state = self.useSimpleVerification ? .on : .off
-        }
+        let loadedSettings = settingsManager.loadSettings()
+        updateSettings { $0 = loadedSettings }
+        settingsManager.apply(loadedSettings, to: settingsBindings)
     }
 
+    /// Captures current configuration values from the UI and updates the controller's stored settings.
+    /// 
+    /// If UI capture fails or is incomplete, the existing stored settings are used as a fallback.
     private func captureSettingsFromUI() {
-        hostAddress = hostField?.stringValue.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        portNumber = Int(portField?.stringValue ?? "") ?? 0
-        aeDestination = aeDestinationField?.stringValue.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        aeTitle = aeTitleField?.stringValue.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        skipVerification = (skipVerificationCheckbox?.state == .on)
-        useSimpleVerification = (simpleVerificationCheckbox?.state != .off)
+        let capturedSettings = settingsManager.captureSettingsFromUI(settingsBindings, fallback: readSettings())
+        updateSettings { $0 = capturedSettings }
     }
 
+    /// Persist the controller's current backup settings to permanent storage.
+    /// 
+    /// Captures the current in-memory settings snapshot and asks the settings manager to save them.
     private func persistSettings() {
-        defaults.set(hostAddress, forKey: "OsiriXBackupHostAddress")
-        defaults.set(portNumber, forKey: "OsiriXBackupPortNumber")
-        defaults.set(aeDestination, forKey: "OsiriXBackupAEDestination")
-        defaults.set(aeTitle, forKey: "OsiriXBackupAETitle")
-        defaults.set(findscuPath, forKey: "OsiriXBackupFindscuPath")
-        defaults.set(skipVerification, forKey: "OsiriXBackupSkipVerification")
-        defaults.set(useSimpleVerification, forKey: "OsiriXBackupUseSimpleVerification")
-        defaults.synchronize()
+        settingsManager.persistSettings(readSettings())
     }
 
+    /// Validates the current backup configuration stored in the controller.
+    /// - Returns: `true` if the configuration is valid, `false` otherwise.
     private func validateConfiguration() -> Bool {
-        let config = DicomConfiguration(
-            host: hostAddress,
-            port: portNumber,
-            callingAE: aeTitle,
-            calledAE: aeDestination
-        )
-
-        let result = ConfigurationValidator.validate(config)
-
-        if !result.isValid {
-            let alert = NSAlert()
-            alert.messageText = "Configuração Inválida"
-            alert.informativeText = result.errorMessage
-
-            if !result.recoverySuggestions.isEmpty {
-                alert.informativeText += "\n\nSugestões:\n" + result.recoverySuggestions
-            }
-
-            alert.addButton(withTitle: "OK")
-            alert.alertStyle = .warning
-            alert.runModal()
-            return false
-        }
-
-        return true
+        settingsManager.validateConfiguration(readSettings())
     }
 
-    private func presentFindscuMissingAlert() {
-        let alert = NSAlert()
-        alert.messageText = "Ferramenta findscu não encontrada"
-        alert.informativeText = "O utilitário findscu é necessário para verificar a existência de estudos no destino. Ajuste as configurações ou habilite 'Pular verificação'."
-        alert.addButton(withTitle: "OK")
-        alert.runModal()
-    }
-
-    private func presentFindscuExecutionFailureAlert(status: Int32, reason: Process.TerminationReason, output: String) {
-        let alert = NSAlert()
-        alert.messageText = "Falha ao executar findscu"
-
-        let reasonDescription: String
-        switch reason {
-        case .exit:
-            reasonDescription = "exit"
-        case .uncaughtSignal:
-            reasonDescription = "signal"
-        @unknown default:
-            reasonDescription = "unknown"
-        }
-
-        var informativeText = "findscu terminou com código \(status) (motivo: \(reasonDescription))."
-        if !output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            informativeText += "\n\nSaída:\n\(output)"
-        }
-
-        alert.informativeText = informativeText
-        alert.addButton(withTitle: "OK")
-        alert.runModal()
-    }
-
-    // MARK: - Timer & Processing
-
+    /// Starts a periodic timer that triggers queue processing every two seconds and updates the UI to reflect the running backup state.
+    /// 
+    /// Cancels any existing timer before creating and scheduling a new one. The timer fires on the `workerQueue` and invokes `processQueue()`. UI updates to pause, stop, start and close buttons are applied on the main queue.
     private func startTimer() {
         stopTimer()
 
@@ -574,26 +398,30 @@ final class OsiriXBackupController: NSObject {
         }
     }
 
+    /// Cancels the periodic backup timer and clears its reference.
+    /// 
+    /// If a timer is active, it is cancelled to stop future scheduled events and the stored `backupTimer` is set to `nil`.
     private func stopTimer() {
         backupTimer?.cancel()
         backupTimer = nil
     }
 
+    /// Processes the backup work queue and either idles, finalizes the backup, or starts sending the next study.
+    /// 
+    /// This function atomically inspects and updates runtime backup state to decide one of three actions:
+    /// - idle: do nothing if the backup is not running, paused, or concurrency limits are reached;
+    /// - finish: call `finishBackup(interrupted:)` when there are no pending or active transfers; or
+    /// - study: remove the next pending study, mark it active, update the status label, and dispatch a transfer task.
+    /// 
+    /// When dispatching a transfer task, the transfer is executed on `transferQueue` and its completion is handled on `workerQueue` via `handleTransferCompletion(for:success:)`.
     private func processQueue() {
-        enum QueueDecision {
-            case idle
-            case finish
-            case study(PendingStudy)
-        }
-
         let decision = updateState { state -> QueueDecision in
             guard state.isBackupRunning, !state.isBackupPaused else { return .idle }
+            guard state.activeTransfers.count < maxSimultaneousTransfers else { return .idle }
 
             if state.pendingStudies.isEmpty {
                 return state.activeTransfers.isEmpty ? .finish : .idle
             }
-
-            guard state.activeTransfers.count < maxSimultaneousTransfers else { return .idle }
 
             let study = state.pendingStudies.removeFirst()
             state.activeTransfers.insert(study.studyUID)
@@ -605,26 +433,32 @@ final class OsiriXBackupController: NSObject {
             return
         case .finish:
             finishBackup(interrupted: false)
-            return
         case .study(let study):
             let studyUID = study.studyUID
+            let settingsSnapshot = activeSettingsSnapshot()
 
-        DispatchQueue.main.async { [weak self] in
-            self?.updateStatus("Enviando estudo \(studyUID)...")
-        }
+            updateStatus("Enviando estudo \(studyUID)...")
 
-        transferQueue.async { [weak self] in
-            guard let self else { return }
-            autoreleasepool {
-                let success = self.performTransfer(for: study.objectID, studyUID: studyUID)
-                self.workerQueue.async {
-                    self.handleTransferCompletion(for: study, success: success)
+            transferQueue.async { [weak self] in
+                guard let self else { return }
+                autoreleasepool {
+                    let success = self.performTransfer(
+                        for: study.objectID,
+                        studyUID: studyUID,
+                        settings: settingsSnapshot
+                    )
+                    self.workerQueue.async {
+                        self.handleTransferCompletion(for: study, success: success)
+                    }
                 }
             }
         }
-        }
     }
 
+    /// Updates backup state after a transfer finishes, handling success, retry scheduling, persistent failures, progress update, and finalization.
+    /// - Parameters:
+    ///   - study: The pending study whose transfer completed; used to remove from active transfers and (on retry) requeue into pending studies.
+    ///   - success: `true` if the transfer succeeded, `false` if it failed (failure increments per-study attempt count and may trigger retry or a persistent-failure alert).
     private func handleTransferCompletion(for study: PendingStudy, success: Bool) {
         let outcome = updateState { state -> (shouldContinue: Bool, shouldFinish: Bool) in
             guard state.isBackupRunning else {
@@ -648,7 +482,6 @@ final class OsiriXBackupController: NSObject {
                     state.hadTransferFailures = true
                     NSLog("[OsiriXBackupController] Falha persistente ao enviar estudo %@. Ignorando após 3 tentativas.", study.studyUID)
 
-                    // Show error to user for persistent failures
                     DispatchQueue.main.async {
                         let errorType = TransferErrorType.unknown("Falha após 3 tentativas de transferência")
                         TransferErrorHandler.presentError(errorType, studyUID: study.studyUID)
@@ -669,6 +502,10 @@ final class OsiriXBackupController: NSObject {
         }
     }
 
+    /// Finalizes the current backup run, restores controller state, and updates the UI with a summary.
+    /// 
+    /// Stops the backup timer, clears in-memory runtime backup state (pending/active transfers, retry counts, and progress counters), clears the active backup settings snapshot, and updates UI controls and the status label to reflect completion. The displayed status summary distinguishes an interrupted run and runs that ended with transfer failures.
+    /// - Parameter interrupted: When `true`, the run is treated as interrupted and the status summary reflects interruption; when `false`, the summary reflects success or failures based on completed transfer state.
     private func finishBackup(interrupted: Bool) {
         stopTimer()
         let summary = readState { state in
@@ -693,10 +530,11 @@ final class OsiriXBackupController: NSObject {
             state.completedCount = 0
             state.hadTransferFailures = false
         }
+        setActiveBackupSettings(nil)
 
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            self.updateStatus(summary)
+            self.statusLabel?.stringValue = "Status: \(summary)"
             self.pauseBackupButton?.isEnabled = false
             self.pauseBackupButton?.isHidden = true
             self.pauseBackupButton?.title = "Pausar"
@@ -716,6 +554,11 @@ final class OsiriXBackupController: NSObject {
         updateButtonsForRunningState()
     }
 
+    /// Update UI controls to reflect the current backup running and paused state.
+    /// 
+    /// When a backup is running, the start button is relabeled to "Backup em andamento" and disabled, input fields and verification checkboxes are disabled, the pause and stop buttons are shown while the close button is hidden, and the pause button title is set to "Retomar" if paused or "Pausar" otherwise. When no backup is running, the start button is labeled "Iniciar Backup" and enabled, the pause and stop buttons are hidden, and the close button is shown.
+    /// 
+    /// Updates are applied on the main thread.
     private func updateButtonsForRunningState() {
         let snapshot = readState { state in
             (state.isBackupRunning, state.isBackupPaused)
@@ -735,7 +578,6 @@ final class OsiriXBackupController: NSObject {
                 self.aeTitleField?.isEnabled = false
                 self.skipVerificationCheckbox?.isEnabled = false
                 self.simpleVerificationCheckbox?.isEnabled = false
-
                 self.pauseBackupButton?.title = snapshot.1 ? "Retomar" : "Pausar"
             } else {
                 self.startBackupButton?.title = "Iniciar Backup"
@@ -747,6 +589,9 @@ final class OsiriXBackupController: NSObject {
         }
     }
 
+    /// Updates the UI to reflect current backup progress.
+    /// 
+    /// Reads the completed and total study counts, computes the completion percentage, and updates the progress indicator and status label on the main thread. The status label displays "Status: X de Y estudos sincronizados".
     private func updateProgress() {
         let (completed, total) = readState { state in
             (state.completedCount, state.totalStudyCount)
@@ -760,42 +605,61 @@ final class OsiriXBackupController: NSObject {
         }
     }
 
+    /// Updates the controller's status label to display the provided message.
+    /// - Parameter message: The text to append after the "Status: " prefix in the status label; the update is performed on the main thread.
     private func updateStatus(_ message: String) {
-        DispatchQueue.main.async { [weak self] in
+        let updateBlock: () -> Void = { [weak self] in
             self?.statusLabel?.stringValue = "Status: \(message)"
+        }
+
+        if Thread.isMainThread {
+            updateBlock()
+        } else {
+            DispatchQueue.main.async(execute: updateBlock)
         }
     }
 
-    private func performTransfer(for studyID: NSManagedObjectID, studyUID: String) -> Bool {
+    /// Perform the DICOM transfer of a local study to the destination configured in `settings`.
+    /// - Parameters:
+    ///   - studyID: The Core Data `NSManagedObjectID` identifying the local study to send.
+    ///   - studyUID: The DICOM Study Instance UID of the study.
+    ///   - settings: Backup settings used to configure destination and verification behavior.
+    /// - Returns: `true` if the study was transferred successfully, `false` otherwise.
+    private func performTransfer(
+        for studyID: NSManagedObjectID,
+        studyUID: String,
+        settings: BackupSettings
+    ) -> Bool {
         let destination = StudyTransferDestination(
-            host: hostAddress,
-            port: portNumber,
-            callingAE: aeTitle,
-            calledAE: aeDestination
+            host: settings.hostAddress,
+            port: settings.portNumber,
+            callingAE: settings.aeTitle,
+            calledAE: settings.aeDestination
         )
 
         let verificationMode: TransferVerificationMode
-        if skipVerification {
+        if settings.skipVerification {
             verificationMode = .skip
-        } else if useSimpleVerification {
-            verificationMode = .simple { [weak self] in
-                guard let self else { return false }
-                return self.studyExistsWithCountCheck(studyUID: studyUID)
-            }
         } else {
-            verificationMode = .advanced { [weak self] in
-                guard let self else { return false }
-                return self.studyExistsOnDestination(studyUID: studyUID)
+            let remoteStudyChecker = makeRemoteStudyChecker(settings: settings)
+            if settings.useSimpleVerification {
+                verificationMode = .simple {
+                    remoteStudyChecker.studyExistsWithCountCheck(studyUID: studyUID)
+                }
+            } else {
+                verificationMode = .advanced {
+                    remoteStudyChecker.studyExistsOnDestination(studyUID: studyUID)
+                }
             }
         }
 
-#if canImport(CoreData)
+        #if canImport(CoreData)
         guard let database = DicomDatabase.activeLocalDatabase() else {
             NSLog("[OsiriXBackupController] Não foi possível localizar o banco de dados ativo para o estudo %@.", studyUID)
             return false
         }
 
-        guard let transferContext = makeTransferContext(from: database) else {
+        guard let transferContext = studyRepository.makeTransferContext(from: database) else {
             NSLog("[OsiriXBackupController] Não foi possível criar um contexto de transferência para o estudo %@.", studyUID)
             return false
         }
@@ -829,7 +693,7 @@ final class OsiriXBackupController: NSObject {
         }
 
         return transferSuccess
-#else
+        #else
         var study: DicomStudy?
         let fetchBlock = {
             guard let database = DicomDatabase.activeLocalDatabase(),
@@ -860,308 +724,95 @@ final class OsiriXBackupController: NSObject {
         )
 
         return outcome.success
-#endif
+        #endif
     }
 
-#if canImport(CoreData)
-    private func makeTransferContext(from database: AnyObject) -> NSManagedObjectContext? {
-        if let coordinator: NSPersistentStoreCoordinator = value(forKey: "persistentStoreCoordinator", in: database) {
-            let context = NSManagedObjectContext(concurrencyType: .privateQueueConcurrencyType)
-            context.persistentStoreCoordinator = coordinator
-            context.mergePolicy = NSMergeByPropertyObjectTrumpMergePolicy
-            context.undoManager = nil
-            return context
-        }
-
-        if let parentContext: NSManagedObjectContext = value(forKey: "managedObjectContext", in: database) {
-            let context = NSManagedObjectContext(concurrencyType: .privateQueueConcurrencyType)
-            context.parent = parentContext
-            context.mergePolicy = parentContext.mergePolicy
-            context.undoManager = nil
-            return context
-        }
-
-        return nil
-    }
-#endif
-
-    private func value<T>(forKey key: String, in object: AnyObject?) -> T? {
-        guard let object else { return nil }
-#if canImport(ObjectiveC)
-        return (object as? NSObject)?.value(forKey: key) as? T
-#else
-        var mirror: Mirror? = Mirror(reflecting: object)
-        while let current = mirror {
-            for child in current.children where child.label == key {
-                return child.value as? T
-            }
-            mirror = current.superclassMirror
-        }
-        return nil
-#endif
-    }
-
-    // MARK: - Helpers
-
-    private func fetchPendingStudies() -> [PendingStudy] {
-        var result: [PendingStudy] = []
-
-        let fetchBlock = {
-            guard let database = DicomDatabase.activeLocalDatabase() else {
-                NSLog("[OsiriXBackupController] Nenhum banco de dados ativo encontrado.")
-                return
-            }
-
-            guard let studies = database.objects(forEntity: "Study") as? [DicomStudy] else {
-                NSLog("[OsiriXBackupController] Não foi possível carregar estudos do banco de dados.")
-                return
-            }
-
-            result = studies.map { study in
-                let uid = study.studyInstanceUID ?? UUID().uuidString
-                return PendingStudy(objectID: study.objectID, studyUID: uid)
-            }
-        }
-
-        if Thread.isMainThread {
-            fetchBlock()
-        } else {
-            DispatchQueue.main.sync(execute: fetchBlock)
-        }
-
-        return result
-    }
-
+    /// Resolve the findscu executable path and update the stored backup settings.
+    /// 
+    /// Updates the controller's settings with the resolved path.
+    /// - Returns: The resolved filesystem path to `findscu`, or `nil` if no executable was found.
     private func resolveFindscuPath() -> String? {
-        return findscuLocator.resolve()
+        let path = findscuLocator.resolve()
+        updateSettings { $0.findscuPath = path }
+        return path
     }
 
-    private func bundledFindscuPath() -> String? {
-        let pluginBundle = resourceBundle
-        let resourcePath = pluginBundle.path(forResource: "findscu", ofType: nil)
-        if let resourcePath, FileManager.default.isExecutableFile(atPath: resourcePath) {
-            return resourcePath
-        }
-
-        if let bundlePath = pluginBundle.bundlePath as NSString? {
-            let candidate = bundlePath.appendingPathComponent("Contents/Resources/findscu")
-            if FileManager.default.isExecutableFile(atPath: candidate) {
-                return candidate
-            }
-        }
-
-        return nil
-    }
-
-    private func bundledStorescuPath() -> String? {
-        let pluginBundle = resourceBundle
-        let resourcePath = pluginBundle.path(forResource: "storescu", ofType: nil)
-        if let resourcePath, FileManager.default.isExecutableFile(atPath: resourcePath) {
-            return resourcePath
-        }
-
-        if let bundlePath = pluginBundle.bundlePath as NSString? {
-            let candidate = bundlePath.appendingPathComponent("Contents/Resources/storescu")
-            if FileManager.default.isExecutableFile(atPath: candidate) {
-                return candidate
-            }
-        }
-
-        return nil
-    }
-
-    private func studyExistsOnDestination(studyUID: String) -> Bool {
-        guard let findscuPath = resolveFindscuPath() else { return false }
-
-        do {
-            let result = try AsyncProcessRunner.runSynchronously(
-                executablePath: findscuPath,
-                arguments: [
-                    "-v",
-                    "-aet", aeTitle,
-                    "-aec", aeDestination,
-                    "-P",
-                    "-k", "QueryRetrieveLevel=STUDY",
-                    "-k", "StudyInstanceUID=\(studyUID)",
-                    hostAddress,
-                    "\(portNumber)"
-                ],
-                timeout: 30.0
-            )
-
-            guard result.success else {
-                NSLog(
-                    "[OsiriXBackupController] findscu falhou ao verificar estudo %@: status=%d reason=%@ output=%@",
-                    studyUID,
-                    result.exitCode,
-                    String(describing: result.terminationReason),
-                    result.combinedOutput
-                )
-                DispatchQueue.main.async { [weak self] in
-                    self?.presentFindscuExecutionFailureAlert(
-                        status: result.exitCode,
-                        reason: result.terminationReason,
-                        output: result.combinedOutput
+    /// Creates a `RemoteStudyChecker` configured for the given backup settings.
+    /// 
+    /// The checker is initialized with the destination host/port and AE titles from `settings`. Its `findscuResolver` returns a path captured before the checker is created. Its `failureAlertHandler` presents a findscu execution failure alert on the main thread using the controller's settings manager.
+    /// - Parameter settings: Backup settings providing host, port, AE title, AE destination, and an optional `findscuPath`.
+    /// - Returns: A `RemoteStudyChecker` instance configured for the provided settings.
+    private func makeRemoteStudyChecker(settings: BackupSettings) -> RemoteStudyChecker {
+        let resolvedFindscu = settings.findscuPath ?? resolveFindscuPath()
+        RemoteStudyChecker(
+            hostAddress: settings.hostAddress,
+            portNumber: settings.portNumber,
+            aeTitle: settings.aeTitle,
+            aeDestination: settings.aeDestination,
+            findscuResolver: { resolvedFindscu },
+            failureAlertHandler: { [weak self] status, reason, output in
+                DispatchQueue.main.async {
+                    self?.settingsManager.presentFindscuExecutionFailureAlert(
+                        status: status,
+                        reason: reason,
+                        output: output
                     )
                 }
-                return false
             }
-
-            return result.output.contains(studyUID)
-        } catch {
-            NSLog("[OsiriXBackupController] Erro ao executar findscu: %@", error.localizedDescription)
-            return false
-        }
+        )
     }
 
-    /// Asynchronous version of studyExistsOnDestination (non-blocking)
-    private func studyExistsOnDestinationAsync(
-        studyUID: String,
-        completion: @escaping (Bool) -> Void
-    ) {
-        guard let findscuPath = resolveFindscuPath() else {
-            completion(false)
-            return
-        }
-
-        AsyncProcessRunner.run(
-            executablePath: findscuPath,
-            arguments: [
-                "-v",
-                "-aet", aeTitle,
-                "-aec", aeDestination,
-                "-P",
-                "-k", "QueryRetrieveLevel=STUDY",
-                "-k", "StudyInstanceUID=\(studyUID)",
-                hostAddress,
-                "\(portNumber)"
-            ],
-            timeout: 30.0
-        ) { [weak self] result in
-            guard let self else {
-                completion(false)
-                return
-            }
-
-            switch result {
-            case .success(let processResult):
-                if processResult.success {
-                    completion(processResult.output.contains(studyUID))
-                } else {
-                    NSLog(
-                        "[OsiriXBackupController] findscu falhou ao verificar estudo %@: status=%d",
-                        studyUID,
-                        processResult.exitCode
-                    )
-                    completion(false)
-                }
-
-            case .failure(let error):
-                NSLog("[OsiriXBackupController] Erro ao executar findscu: %@", error.localizedDescription)
-                completion(false)
-            }
-        }
-    }
-
-    private func studyExistsWithCountCheck(studyUID: String) -> Bool {
-        guard let findscuPath = resolveFindscuPath() else { return false }
-
-        do {
-            let result = try AsyncProcessRunner.runSynchronously(
-                executablePath: findscuPath,
-                arguments: [
-                    "-S", "-xi",
-                    "-k", "0008,0052=STUDY",
-                    "-k", "0020,000D=\(studyUID)",
-                    "-k", "0020,1200",
-                    "-k", "0020,1206",
-                    "-aet", aeTitle,
-                    "-aec", aeDestination,
-                    "-to", "30",
-                    hostAddress,
-                    "\(portNumber)"
-                ],
-                timeout: 35.0
-            )
-
-            guard result.success else {
-                NSLog(
-                    "[OsiriXBackupController] findscu falhou em verificação simplificada para %@: status=%d",
-                    studyUID,
-                    result.exitCode
-                )
-                DispatchQueue.main.async { [weak self] in
-                    self?.presentFindscuExecutionFailureAlert(
-                        status: result.exitCode,
-                        reason: result.terminationReason,
-                        output: result.combinedOutput
-                    )
-                }
-                return false
-            }
-
-            return result.output.contains("# Dicom-Data-Set")
-        } catch {
-            NSLog("[OsiriXBackupController] Erro ao executar findscu em modo simplificado: %@", error.localizedDescription)
-            return false
-        }
-    }
-
-    /// Asynchronous version of studyExistsWithCountCheck (non-blocking)
-    private func studyExistsWithCountCheckAsync(
-        studyUID: String,
-        completion: @escaping (Bool) -> Void
-    ) {
-        guard let findscuPath = resolveFindscuPath() else {
-            completion(false)
-            return
-        }
-
-        AsyncProcessRunner.run(
-            executablePath: findscuPath,
-            arguments: [
-                "-S", "-xi",
-                "-k", "0008,0052=STUDY",
-                "-k", "0020,000D=\(studyUID)",
-                "-k", "0020,1200",
-                "-k", "0020,1206",
-                "-aet", aeTitle,
-                "-aec", aeDestination,
-                "-to", "30",
-                hostAddress,
-                "\(portNumber)"
-            ],
-            timeout: 35.0
-        ) { result in
-            switch result {
-            case .success(let processResult):
-                completion(processResult.success && processResult.output.contains("# Dicom-Data-Set"))
-
-            case .failure(let error):
-                NSLog("[OsiriXBackupController] Erro ao executar findscu: %@", error.localizedDescription)
-                completion(false)
-            }
-        }
-    }
-}
-
-// MARK: - State Helpers
-
-private extension OsiriXBackupController {
+    /// Applies a mutation to the current `BackupState` and returns the closure's result.
+    /// - Parameter block: A closure that receives the current `BackupState` as an `inout` parameter to read or modify it.
+    /// - Returns: The value returned by `block`.
     @discardableResult
-    func updateState<T>(_ block: (inout BackupState) -> T) -> T {
-        stateQueue.sync {
-            block(&state)
-        }
+    private func updateState<T>(_ block: (inout BackupState) -> T) -> T {
+        backupStateManager.update(block)
     }
 
-    func readState<T>(_ block: (BackupState) -> T) -> T {
-        stateQueue.sync {
-            block(state)
-        }
+    /// Invoke a closure with the current backup state and return its result.
+    /// 
+    /// The read is performed through `backupStateManager`, providing a thread-safe snapshot of `BackupState` to the closure.
+    /// - Parameter block: A closure that receives the current `BackupState` and returns a value.
+    /// - Returns: The value produced by `block` when applied to the current `BackupState`.
+    private func readState<T>(_ block: (BackupState) -> T) -> T {
+        backupStateManager.read(block)
     }
 
-    func isBackupRunning() -> Bool {
+    /// Reports whether a backup run is currently active.
+    /// - Returns: `true` if a backup run is active, `false` otherwise.
+    private func isBackupRunning() -> Bool {
         readState { $0.isBackupRunning }
+    }
+
+    /// Returns a thread-safe snapshot of the current backup settings.
+    /// - Returns: The `BackupSettings` instance representing the current stored settings.
+    private func readSettings() -> BackupSettings {
+        settingsQueue.sync { settings }
+    }
+
+    /// Performs a thread-safe mutation of the controller's stored `BackupSettings` using the provided closure.
+    /// - Parameters:
+    ///   - block: A closure that receives the current `BackupSettings` as an `inout` parameter and applies desired mutations. The mutation is applied to the controller's stored settings before this method returns.
+    private func updateSettings(_ block: (inout BackupSettings) -> Void) {
+        settingsQueue.sync {
+            block(&settings)
+        }
+    }
+
+    /// Stores a snapshot of backup settings used for in-flight transfers, updating it atomically on the settings queue.
+    /// - Parameter settings: The snapshot to use for the active backup; pass `nil` to clear the snapshot.
+    private func setActiveBackupSettings(_ settings: BackupSettings?) {
+        settingsQueue.sync {
+            activeBackupSettings = settings
+        }
+    }
+
+    /// Returns the snapshot of backup settings that should be used for in-flight transfers.
+    /// - Returns: The active backup settings snapshot if one exists, otherwise the current persisted settings.
+    private func activeSettingsSnapshot() -> BackupSettings {
+        settingsQueue.sync {
+            activeBackupSettings ?? settings
+        }
     }
 }

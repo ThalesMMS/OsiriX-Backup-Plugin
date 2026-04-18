@@ -1,5 +1,9 @@
 import Foundation
+#if canImport(OsiriXAPI)
 import OsiriXAPI
+#else
+typealias PluginFilter = NSObject
+#endif
 
 /// Swift placeholder for the advanced backup behaviours.
 /// Use this type to encapsulate networking, DICOM transfers and scheduling rules.

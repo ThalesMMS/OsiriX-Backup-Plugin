@@ -28,12 +28,23 @@ final class ConfigurationValidatorTests: XCTestCase {
         XCTAssertNil(ConfigurationValidator.validateHost("::1")) // Loopback
         XCTAssertNil(ConfigurationValidator.validateHost("fe80::1"))
         XCTAssertNil(ConfigurationValidator.validateHost("::"))
+        XCTAssertNil(ConfigurationValidator.validateHost("::ffff:192.168.1.10"))
     }
 
     func testInvalidIPv6Addresses() {
         XCTAssertNotNil(ConfigurationValidator.validateHost("2001:0db8:85a3::8a2e::7334")) // Double ::
         XCTAssertNotNil(ConfigurationValidator.validateHost("gggg::1")) // Invalid hex
         XCTAssertNotNil(ConfigurationValidator.validateHost("2001:db8:85a3:0:0:8a2e:370:7334:extra")) // Too many parts
+    }
+
+    func testMalformedIPv6IsClassifiedAsIPAddressError() {
+        let error = ConfigurationValidator.validateHost("2001:db8:::1")
+
+        if case .invalidIPAddress = error {
+            // Expected
+        } else {
+            XCTFail("Expected invalidIPAddress for malformed IPv6 host")
+        }
     }
 
     func testValidHostnames() {
@@ -43,6 +54,7 @@ final class ConfigurationValidatorTests: XCTestCase {
         XCTAssertNil(ConfigurationValidator.validateHost("my-server"))
         XCTAssertNil(ConfigurationValidator.validateHost("server01"))
         XCTAssertNil(ConfigurationValidator.validateHost("pacs-server.hospital.local"))
+        XCTAssertNil(ConfigurationValidator.validateHost("pacs-server.hospital.local."))
     }
 
     func testInvalidHostnames() {

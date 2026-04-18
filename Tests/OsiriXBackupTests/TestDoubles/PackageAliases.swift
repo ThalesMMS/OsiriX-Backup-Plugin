@@ -1,0 +1,27 @@
+import Foundation
+@testable import OsiriXBackupPlugin
+
+typealias BackupHistory = OsiriXBackupPlugin.BackupHistory
+typealias BackupRecord = OsiriXBackupPlugin.BackupRecord
+typealias BackupSnapshotEntry = OsiriXBackupPlugin.BackupSnapshotEntry
+typealias CronExpression = OsiriXBackupPlugin.CronExpression
+typealias CronField = OsiriXBackupPlugin.CronField
+typealias AsyncProcessRunner = OsiriXBackupPlugin.AsyncProcessRunner
+typealias ConfigurationValidator = OsiriXBackupPlugin.ConfigurationValidator
+typealias DicomConfiguration = OsiriXBackupPlugin.DicomConfiguration
+public typealias DicomSeries = OsiriXBackupPlugin.DicomSeries
+public typealias DicomStudy = OsiriXBackupPlugin.DicomStudy
+typealias OsiriXBackupCore = OsiriXBackupPlugin.OsiriXBackupCore
+typealias OsiriXBackupSchedule = OsiriXBackupPlugin.OsiriXBackupSchedule
+typealias OsiriXBackupType = OsiriXBackupPlugin.OsiriXBackupType
+typealias OsiriXCompressionEngine = OsiriXBackupPlugin.OsiriXCompressionEngine
+typealias OsiriXCompressionError = OsiriXBackupPlugin.OsiriXCompressionError
+typealias OsiriXCompressionType = OsiriXBackupPlugin.OsiriXCompressionType
+typealias OsiriXDeduplicationEngine = OsiriXBackupPlugin.OsiriXDeduplicationEngine
+typealias OsiriXIncrementalBackupManager = OsiriXBackupPlugin.OsiriXIncrementalBackupManager
+public typealias OsiriXIntegrityValidator = OsiriXBackupPlugin.OsiriXIntegrityValidator
+typealias OsiriXRealtimeMonitor = OsiriXBackupPlugin.OsiriXRealtimeMonitor
+typealias OsiriXSmartScheduler = OsiriXBackupPlugin.OsiriXSmartScheduler
+public typealias OsiriXTransferQueueItem = OsiriXBackupPlugin.OsiriXTransferQueueItem
+typealias ProcessResult = OsiriXBackupPlugin.ProcessResult
+typealias ValidationResult = OsiriXBackupPlugin.ValidationResult

@@ -1,43 +1,6 @@
 import XCTest
 @testable import OsiriXBackupPlugin
 
-private final class MockDicomImage: NSObject {
-    var sopInstanceUID: String
-
-    init(uid: String) {
-        self.sopInstanceUID = uid
-    }
-}
-
-private final class MockDicomSeries: NSObject {
-    var seriesInstanceUID: String
-    var modality: String
-    var images: [MockDicomImage]
-
-    init(uid: String, modality: String, images: [MockDicomImage]) {
-        self.seriesInstanceUID = uid
-        self.modality = modality
-        self.images = images
-    }
-}
-
-private final class MockDicomStudy: DicomStudy {
-    var studyInstanceUID: String
-    var name: String
-    var date: Date
-    var modality: String
-    var series: [MockDicomSeries]
-
-    init(uid: String, name: String, modality: String, date: Date, series: [MockDicomSeries]) {
-        self.studyInstanceUID = uid
-        self.name = name
-        self.modality = modality
-        self.date = date
-        self.series = series
-        super.init()
-    }
-}
-
 final class OsiriXBackupCoreTests: XCTestCase {
     override func setUp() {
         super.setUp()

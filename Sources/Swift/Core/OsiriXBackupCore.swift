@@ -29,11 +29,11 @@ public enum OsiriXTransferStatus: Int {
 
 #if !canImport(OsiriXAPI)
 #if canImport(ObjectiveC)
-@objc public class DicomStudy: NSObject {}
-@objc public class DicomSeries: NSObject {}
+@objc open class DicomStudy: NSObject {}
+@objc open class DicomSeries: NSObject {}
 #else
-public class DicomStudy: NSObject {}
-public class DicomSeries: NSObject {}
+open class DicomStudy: NSObject {}
+open class DicomSeries: NSObject {}
 #endif
 #endif
 
@@ -69,10 +69,24 @@ private enum CompressionHelper {
     }
 
     #if canImport(Compression)
+    /// Performs a zlib compression or decompression pass on the given data using the specified stream operation.
+    /// - Parameters:
+    ///   - data: The input bytes to compress or decompress.
+    ///   - operation: The `compression_stream_operation` specifying encode (compress) or decode (decompress).
+    /// - Returns: A `Data` object containing the resulting compressed or decompressed bytes. Returns the original (empty) `Data` if `data` is empty, or `nil` if the stream operation fails.
     private static func perform(_ data: Data, operation: compression_stream_operation) -> Data? {
         guard !data.isEmpty else { return data }
 
-        var stream = compression_stream()
+        let placeholder = UnsafeMutablePointer<UInt8>.allocate(capacity: 1)
+        defer { placeholder.deallocate() }
+
+        var stream = compression_stream(
+            dst_ptr: placeholder,
+            dst_size: 0,
+            src_ptr: UnsafePointer(placeholder),
+            src_size: 0,
+            state: nil
+        )
         var status = compression_stream_init(&stream, operation, COMPRESSION_ZLIB)
         guard status != COMPRESSION_STATUS_ERROR else { return nil }
         defer { compression_stream_destroy(&stream) }
@@ -92,47 +106,38 @@ private enum CompressionHelper {
             stream.dst_ptr = destinationBuffer
             stream.dst_size = bufferSize
 
+            let flags = operation == COMPRESSION_STREAM_ENCODE ? Int32(COMPRESSION_STREAM_FINALIZE.rawValue) : 0
+
             repeat {
-                status = compression_stream_process(&stream, 0)
+                let sourceSizeBefore = stream.src_size
+                let destinationSizeBefore = stream.dst_size
+                status = compression_stream_process(&stream, flags)
+                let outputSize = bufferSize - stream.dst_size
 
                 switch status {
                 case COMPRESSION_STATUS_OK, COMPRESSION_STATUS_END:
-                    if stream.dst_size == 0 || status == COMPRESSION_STATUS_END {
-                        output.append(destinationBuffer, count: bufferSize - stream.dst_size)
+                    if outputSize > 0 {
+                        output.append(destinationBuffer, count: outputSize)
                         stream.dst_ptr = destinationBuffer
                         stream.dst_size = bufferSize
+                    }
+                    if status == COMPRESSION_STATUS_OK &&
+                        outputSize == 0 &&
+                        stream.src_size == sourceSizeBefore &&
+                        stream.dst_size == destinationSizeBefore {
+                        return nil
                     }
                 case COMPRESSION_STATUS_ERROR:
                     return nil
                 default:
-                    break
+                    return nil
                 }
             } while status == COMPRESSION_STATUS_OK
-
-            if stream.dst_size < bufferSize {
-                output.append(destinationBuffer, count: bufferSize - stream.dst_size)
-            }
 
             return output
         }
     }
     #endif
-}
-
-private func lookupValue(for key: String, in object: AnyObject?) -> Any? {
-    guard let object else { return nil }
-#if canImport(ObjectiveC)
-    return (object as? NSObject)?.value(forKey: key)
-#else
-    var mirror: Mirror? = Mirror(reflecting: object)
-    while let current = mirror {
-        for child in current.children where child.label == key {
-            return child.value
-        }
-        mirror = current.superclassMirror
-    }
-    return nil
-#endif
 }
 
 private enum SHA256Hasher {
@@ -757,14 +762,12 @@ public final class OsiriXIntegrityValidator: NSObject {
 
     private static func totalImages(in study: DicomStudy) -> UInt {
         guard let series = lookupValue(for: "series", in: study) as? [Any] else { return 0 }
-        var total: UInt = 0
-        for element in series {
+        return series.reduce(into: UInt(0)) { total, element in
             if let dicomSeries = element as? NSObject,
                let images = lookupValue(for: "images", in: dicomSeries) as? [Any] {
                 total += UInt(images.count)
             }
         }
-        return total
     }
 }
 

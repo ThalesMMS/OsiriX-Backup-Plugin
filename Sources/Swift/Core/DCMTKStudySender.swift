@@ -82,23 +82,13 @@ public struct DCMTKStudySender: StudyTransferSending {
         item.totalImages = totalImages
         item.transferredImages = 0
 
-        // Create temporary directory for export
-        let tempDirectory = fileManager.temporaryDirectory
-            .appendingPathComponent("OsiriXBackup_\(UUID().uuidString)", isDirectory: true)
-
-        guard (try? fileManager.createDirectory(at: tempDirectory, withIntermediateDirectories: true)) != nil else {
-            throw StudyTransferError.temporaryDirectoryCreationFailed
-        }
-
-        defer {
-            // Clean up temporary directory
-            try? fileManager.removeItem(at: tempDirectory)
-        }
-
-        // Export study to temporary directory
-        let exportedFiles = try exportStudy(study, to: tempDirectory)
+        // Discover existing image files for transfer
+        let exportedFiles = try exportStudy(study)
         guard !exportedFiles.isEmpty else {
             throw StudyTransferError.studyExportFailed("Nenhum arquivo foi exportado")
+        }
+        guard UInt(exportedFiles.count) == totalImages else {
+            throw StudyTransferError.studyExportFailed("Exportação incompleta: \(exportedFiles.count) de \(totalImages) arquivos localizados")
         }
 
         // Transfer files using storescu
@@ -144,47 +134,63 @@ public struct DCMTKStudySender: StudyTransferSending {
 
     // MARK: - Private Helpers
 
-    /// Exports a DICOM study to a directory
-    /// - Parameters:
-    ///   - study: The study to export
-    ///   - directory: The destination directory
-    /// - Returns: Array of exported file paths
-    private func exportStudy(_ study: DicomStudy, to directory: URL) throws -> [String] {
+    /// Collects filesystem paths of exported DICOM images for a study.
+    /// 
+    /// Attempts to read the study's series and images (using OsiriX APIs when available or a reflection fallback)
+    /// and validates every image exposes an existing file path.
+    /// - Parameter study: The `DicomStudy` to enumerate for exported image files.
+    /// - Returns: An array of filesystem paths (`[String]`) for DICOM files that were found to exist.
+    private func exportStudy(_ study: DicomStudy) throws -> [String] {
+        let imageObjects = try imageObjects(in: study)
         var exportedFiles: [String] = []
 
-        #if canImport(OsiriXAPI)
-        // Use OsiriX's native export functionality if available
-        if let series = study.value(forKey: "series") as? NSSet {
-            for seriesObj in series {
-                guard let dicomSeries = seriesObj as? DicomSeries else { continue }
+        for (index, imageObj) in imageObjects.enumerated() {
+            guard let path = lookupValue(for: "completePath", in: imageObj) as? String,
+                  !path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                throw StudyTransferError.studyExportFailed("Imagem \(index + 1) sem completePath válido")
+            }
 
-                if let images = dicomSeries.value(forKey: "images") as? NSSet {
-                    for imageObj in images {
-                        if let path = (imageObj as AnyObject).value(forKey: "completePath") as? String,
-                           fileManager.fileExists(atPath: path) {
-                            exportedFiles.append(path)
-                        }
-                    }
-                }
+            guard fileManager.fileExists(atPath: path) else {
+                throw StudyTransferError.studyExportFailed("Arquivo DICOM não encontrado: \(path)")
             }
+
+            exportedFiles.append(path)
         }
-        #else
-        // Fallback: Try to get paths using reflection
-        if let series = lookupValue(for: "series", in: study) as? [Any] {
-            for seriesObj in series {
-                if let images = lookupValue(for: "images", in: seriesObj) as? [Any] {
-                    for imageObj in images {
-                        if let path = lookupValue(for: "completePath", in: imageObj as AnyObject) as? String,
-                           fileManager.fileExists(atPath: path) {
-                            exportedFiles.append(path)
-                        }
-                    }
-                }
-            }
-        }
-        #endif
 
         return exportedFiles
+    }
+
+    private func imageObjects(in study: DicomStudy) throws -> [Any] {
+        guard let seriesCollection = collectionValues(forKey: "series", in: study) else {
+            throw StudyTransferError.studyExportFailed("Estudo sem coleção de séries legível")
+        }
+
+        var imageObjects: [Any] = []
+        for (seriesIndex, seriesObj) in seriesCollection.enumerated() {
+            guard let images = collectionValues(forKey: "images", in: seriesObj) else {
+                throw StudyTransferError.studyExportFailed("Série \(seriesIndex + 1) sem coleção de imagens legível")
+            }
+            imageObjects.append(contentsOf: images)
+        }
+
+        return imageObjects
+    }
+
+    private func collectionValues(forKey key: String, in object: Any) -> [Any]? {
+        guard let value = lookupValue(for: key, in: object) else { return nil }
+        if let array = value as? [Any] {
+            return array
+        }
+        if let nsArray = value as? NSArray {
+            return nsArray.map { $0 }
+        }
+        if let set = value as? NSSet {
+            return set.allObjects
+        }
+        if let orderedSet = value as? NSOrderedSet {
+            return orderedSet.array
+        }
+        return nil
     }
 
     /// Transfers a single DICOM file using storescu
@@ -217,20 +223,8 @@ public struct DCMTKStudySender: StudyTransferSending {
     }
 
     /// Helper to lookup values using reflection (fallback when OsiriXAPI is not available)
-    private func lookupValue(for key: String, in object: AnyObject?) -> Any? {
-        guard let object else { return nil }
-        #if canImport(ObjectiveC)
-        return (object as? NSObject)?.value(forKey: key)
-        #else
-        var mirror: Mirror? = Mirror(reflecting: object)
-        while let current = mirror {
-            for child in current.children where child.label == key {
-                return child.value
-            }
-            mirror = current.superclassMirror
-        }
-        return nil
-        #endif
+    private func lookupValue(for key: String, in object: Any?) -> Any? {
+        OsiriXBackupPlugin.lookupValue(forKey: key, in: object)
     }
 }
 

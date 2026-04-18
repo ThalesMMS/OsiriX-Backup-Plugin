@@ -7,6 +7,13 @@ public struct ProcessResult {
     public let output: String
     public let error: String
 
+    public init(exitCode: Int32, terminationReason: Process.TerminationReason, output: String, error: String) {
+        self.exitCode = exitCode
+        self.terminationReason = terminationReason
+        self.output = output
+        self.error = error
+    }
+
     public var success: Bool {
         exitCode == 0
     }
@@ -129,7 +136,7 @@ public final class AsyncProcessRunner {
             case .executionFailed(let message):
                 return "Process execution failed: \(message)"
             case .timeout(let timeout, _):
-                return "Process timed out after \(timeout) seconds"
+                return "Process timeout after \(timeout) seconds"
             }
         }
     }

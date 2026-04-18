@@ -23,7 +23,7 @@ Perform these steps in a staging OsiriX environment with the Swift plugin build:
 
 1. **Install and launch**
    - Build the plugin with Xcode (Release configuration) and copy the bundle into `~/Library/Application Support/OsiriX/Plugins`.
-   - Start OsiriX and confirm that the "Backup DICOM" menu entry is visible under *Plugins*.
+   - Start OsiriX and confirm that the *Iniciar Backup DICOM* menu entry is visible under *Plugins*.
 2. **Configuration window smoke test**
    - Open *Configurações de Backup* and verify that host, port, AE titles, and verification toggles persist after closing and reopening the window.
    - Toggle "Pular verificação" and confirm that the UI disables the findscu picker.
