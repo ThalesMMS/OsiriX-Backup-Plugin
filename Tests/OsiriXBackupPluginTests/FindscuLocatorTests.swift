@@ -30,7 +30,7 @@ final class FindscuLocatorTests: XCTestCase {
         let runner = DefaultFindscuProcessRunner()
         XCTAssertThrowsError(try runner.run(path: "/bin/sh", arguments: ["-c", "echo failure >&2; exit 2"])) { error in
             guard case let FindscuProcessError.nonZeroExit(status, _, output) = error else {
-                XCTFail("Esperado erro FindscuProcessError, mas foi \(error)")
+                XCTFail("Expected FindscuProcessError, but got \(error)")
                 return
             }
             XCTAssertEqual(status, 2)

@@ -476,11 +476,11 @@ final class OsiriXBackupController: NSObject {
                 state.retryCounts[study.studyUID] = attempts
                 if attempts < 3 {
                     state.pendingStudies.append(study)
-                    NSLog("[OsiriXBackupController] Tentativa %d de 3 falhou para estudo %@. Reagendando...", attempts, study.studyUID)
+                    NSLog("[OsiriXBackupController] Attempt %d of 3 failed for study %@. Rescheduling...", attempts, study.studyUID)
                 } else {
                     state.completedCount += 1
                     state.hadTransferFailures = true
-                    NSLog("[OsiriXBackupController] Falha persistente ao enviar estudo %@. Ignorando após 3 tentativas.", study.studyUID)
+                    NSLog("[OsiriXBackupController] Persistent failure sending study %@. Skipping after 3 attempts.", study.studyUID)
 
                     DispatchQueue.main.async {
                         let errorType = TransferErrorType.unknown("Falha após 3 tentativas de transferência")
@@ -655,12 +655,12 @@ final class OsiriXBackupController: NSObject {
 
         #if canImport(CoreData)
         guard let database = DicomDatabase.activeLocalDatabase() else {
-            NSLog("[OsiriXBackupController] Não foi possível localizar o banco de dados ativo para o estudo %@.", studyUID)
+            NSLog("[OsiriXBackupController] Could not locate the active database for study %@.", studyUID)
             return false
         }
 
         guard let transferContext = studyRepository.makeTransferContext(from: database) else {
-            NSLog("[OsiriXBackupController] Não foi possível criar um contexto de transferência para o estudo %@.", studyUID)
+            NSLog("[OsiriXBackupController] Could not create a transfer context for study %@.", studyUID)
             return false
         }
 
@@ -670,7 +670,7 @@ final class OsiriXBackupController: NSObject {
         transferContext.performAndWait {
             do {
                 guard let study = try transferContext.existingObject(with: studyID) as? DicomStudy else {
-                    NSLog("[OsiriXBackupController] Não foi possível localizar o estudo %@ para envio.", studyUID)
+                    NSLog("[OsiriXBackupController] Could not locate study %@ for transfer.", studyUID)
                     return
                 }
 
@@ -684,12 +684,12 @@ final class OsiriXBackupController: NSObject {
                 transferSuccess = outcome.success
                 didAttemptTransfer = true
             } catch {
-                NSLog("[OsiriXBackupController] Erro ao buscar o estudo %@: %@", studyUID, String(describing: error))
+                NSLog("[OsiriXBackupController] Error fetching study %@: %@", studyUID, String(describing: error))
             }
         }
 
         if !didAttemptTransfer {
-            NSLog("[OsiriXBackupController] Não foi possível preparar o estudo %@ para envio.", studyUID)
+            NSLog("[OsiriXBackupController] Could not prepare study %@ for transfer.", studyUID)
         }
 
         return transferSuccess
@@ -698,7 +698,7 @@ final class OsiriXBackupController: NSObject {
         let fetchBlock = {
             guard let database = DicomDatabase.activeLocalDatabase(),
                   let studies = database.objects(forEntity: "Study") as? [DicomStudy] else {
-                NSLog("[OsiriXBackupController] Não foi possível localizar o banco de dados ativo para o estudo %@.", studyUID)
+                NSLog("[OsiriXBackupController] Could not locate the active database for study %@.", studyUID)
                 return
             }
 
@@ -712,7 +712,7 @@ final class OsiriXBackupController: NSObject {
         }
 
         guard let resolvedStudy = study else {
-            NSLog("[OsiriXBackupController] Não foi possível localizar o estudo %@ para envio.", studyUID)
+            NSLog("[OsiriXBackupController] Could not locate study %@ for transfer.", studyUID)
             return false
         }
 

@@ -163,7 +163,7 @@ public final class TransferErrorHandler {
     ///   - studyUID: Optional study UID
     public static func logError(_ errorType: TransferErrorType, studyUID: String? = nil) {
         let studyInfo = studyUID.map { " [Study: \($0)]" } ?? ""
-        NSLog("[TransferError]\(studyInfo) %@ - %@", errorType.title, errorType.message)
+        NSLog("[TransferError]\(studyInfo) %@ - %@", errorType.logTitle, errorType.logMessage)
     }
 
     /// Creates a user-friendly error message from a generic Error
@@ -256,6 +256,54 @@ public final class TransferErrorHandler {
             let pasteboard = NSPasteboard.general
             pasteboard.clearContents()
             pasteboard.setString(details, forType: .string)
+        }
+    }
+}
+
+private extension TransferErrorType {
+    var logTitle: String {
+        switch self {
+        case .configuration:
+            return "Configuration Error"
+        case .connection:
+            return "Connection Error"
+        case .studyTransfer:
+            return "Transfer Error"
+        case .verification:
+            return "Verification Error"
+        case .dcmtkNotFound:
+            return "DCMTK Tool Not Found"
+        case .timeout:
+            return "Timeout"
+        case .insufficientSpace:
+            return "Insufficient Space"
+        case .permissionDenied:
+            return "Permission Denied"
+        case .unknown:
+            return "Unknown Error"
+        }
+    }
+
+    var logMessage: String {
+        switch self {
+        case .configuration(let error):
+            return "Configuration validation failed: \(error.localizedDescription)"
+        case .connection(let details):
+            return "Could not connect to the DICOM server: \(details)"
+        case .studyTransfer(let error):
+            return "Study transfer failed: \(error.localizedDescription)"
+        case .verification(let details):
+            return "Failed to verify the study at the destination: \(details)"
+        case .dcmtkNotFound(let tool):
+            return "DCMTK tool '\(tool)' was not found on the system."
+        case .timeout(let details):
+            return "The operation timed out: \(details)"
+        case .insufficientSpace(let details):
+            return "Insufficient disk space: \(details)"
+        case .permissionDenied(let details):
+            return "Permission denied: \(details)"
+        case .unknown(let details):
+            return "Unexpected error: \(details)"
         }
     }
 }

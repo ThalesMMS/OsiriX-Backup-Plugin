@@ -1,29 +1,29 @@
 import os
 
-def listar_estrutura(pasta_inicial="."):
+def list_structure(initial_folder="."):
     """
-    Lista a estrutura de pastas e arquivos a partir da pasta especificada.
+    Lists the folder and file structure starting from the specified folder.
 
     Args:
-        pasta_inicial (str): O caminho da pasta inicial. O padrão é a pasta atual (".").
+        initial_folder (str): The initial folder path. Defaults to the current folder (".").
     """
-    nome_arquivo = "estrutura_pastas.txt"
-    with open(nome_arquivo, "w", encoding="utf-8") as arquivo:
-        for raiz, pastas, arquivos in os.walk(pasta_inicial):
-            # Escreve o caminho da pasta atual
-            arquivo.write(f"Pasta: {raiz}\n")
+    output_file_name = "folder_structure.txt"
+    with open(output_file_name, "w", encoding="utf-8") as file:
+        for root, folders, files in os.walk(initial_folder):
+            # Writes the current folder path
+            file.write(f"Folder: {root}\n")
 
-            # Escreve as subpastas
-            for pasta in pastas:
-                arquivo.write(f"  Subpasta: {pasta}\n")
+            # Writes the subfolders
+            for folder in folders:
+                file.write(f"  Subfolder: {folder}\n")
 
-            # Escreve os arquivos
-            for arquivo_nome in arquivos:
-                arquivo.write(f"  Arquivo: {arquivo_nome}\n")
+            # Writes the files
+            for file_name in files:
+                file.write(f"  File: {file_name}\n")
 
-            arquivo.write("-" * 40 + "\n")  # Adiciona uma linha separadora
+            file.write("-" * 40 + "\n")  # Adds a separator line
 
-    print(f"Estrutura de pastas e arquivos salva em '{nome_arquivo}'")
+    print(f"Folder and file structure saved to '{output_file_name}'")
 
 if __name__ == "__main__":
-    listar_estrutura()
+    list_structure()

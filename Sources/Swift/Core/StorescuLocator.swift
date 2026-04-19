@@ -170,7 +170,7 @@ public struct StorescuLocator {
             let output = try environment.processRunner.run(path: path, arguments: ["--version"])
             return output.contains("storescu") && output.contains("DCMTK")
         } catch {
-            NSLog("[StorescuLocator] Falha ao validar storescu em %@: %@", path, error.localizedDescription)
+            NSLog("[StorescuLocator] Failed to validate storescu at %@: %@", path, error.localizedDescription)
             return false
         }
     }

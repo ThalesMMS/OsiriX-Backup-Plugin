@@ -100,7 +100,7 @@ struct FindscuLocator {
             let output = try environment.processRunner.run(path: path, arguments: ["--version"])
             return output.contains("findscu") && output.contains("DCMTK")
         } catch {
-            NSLog("[FindscuLocator] Falha ao validar findscu em %@: %@", path, error.localizedDescription)
+            NSLog("[FindscuLocator] Failed to validate findscu at %@: %@", path, error.localizedDescription)
             return false
         }
     }

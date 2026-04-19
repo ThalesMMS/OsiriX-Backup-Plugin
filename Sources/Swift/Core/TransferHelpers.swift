@@ -93,7 +93,7 @@ struct RemoteStudyChecker {
 
             guard result.success else {
                 NSLog(
-                    "[OsiriXBackupController] findscu falhou ao verificar estudo %@: status=%d reason=%@ output=%@",
+                    "[OsiriXBackupController] findscu failed to verify study %@: status=%d reason=%@ output=%@",
                     studyUID,
                     result.exitCode,
                     String(describing: result.terminationReason),
@@ -105,7 +105,7 @@ struct RemoteStudyChecker {
 
             return extractFindSCUMatchCount(from: result.output) > 0
         } catch {
-            NSLog("[OsiriXBackupController] Erro ao executar findscu: %@", error.localizedDescription)
+            NSLog("[OsiriXBackupController] Error executing findscu: %@", error.localizedDescription)
             reportVerificationFailure(studyUID: studyUID, message: "findscu execution failed: \(error.localizedDescription)")
             return false
         }
@@ -132,19 +132,19 @@ struct RemoteStudyChecker {
                     completion(extractFindSCUMatchCount(from: processResult.output) > 0)
                 } else {
                     NSLog(
-                        "[OsiriXBackupController] findscu falhou ao verificar estudo %@: status=%d",
+                        "[OsiriXBackupController] findscu failed to verify study %@: status=%d",
                         studyUID,
                         processResult.exitCode
                     )
                     failureAlertHandler(
                         processResult.exitCode,
                         processResult.terminationReason,
-                        "findscu failed while verifying study \(studyUID): \(processResult.combinedOutput)"
+                        "findscu failed to verify study \(studyUID): \(processResult.combinedOutput)"
                     )
                     completion(false)
                 }
             case .failure(let error):
-                NSLog("[OsiriXBackupController] Erro ao executar findscu: %@", error.localizedDescription)
+                NSLog("[OsiriXBackupController] Error executing findscu: %@", error.localizedDescription)
                 reportVerificationFailure(studyUID: studyUID, message: "findscu execution failed: \(error.localizedDescription)")
                 completion(false)
             }
@@ -167,7 +167,7 @@ struct RemoteStudyChecker {
 
             guard result.success else {
                 NSLog(
-                    "[OsiriXBackupController] findscu falhou em verificação simplificada para %@: status=%d",
+                    "[OsiriXBackupController] findscu failed simplified check for %@: status=%d",
                     studyUID,
                     result.exitCode
                 )
@@ -177,7 +177,7 @@ struct RemoteStudyChecker {
 
             return extractFindSCUMatchCount(from: result.output) > 0
         } catch {
-            NSLog("[OsiriXBackupController] Erro ao executar findscu em modo simplificado: %@", error.localizedDescription)
+            NSLog("[OsiriXBackupController] Error executing findscu in simplified mode: %@", error.localizedDescription)
             reportVerificationFailure(studyUID: studyUID, message: "findscu count-check execution failed: \(error.localizedDescription)")
             return false
         }
@@ -206,12 +206,12 @@ struct RemoteStudyChecker {
                     failureAlertHandler(
                         processResult.exitCode,
                         processResult.terminationReason,
-                        "findscu count-check failed while verifying study \(studyUID): \(processResult.combinedOutput)"
+                        "findscu failed simplified check for \(studyUID): \(processResult.combinedOutput)"
                     )
                     completion(false)
                 }
             case .failure(let error):
-                NSLog("[OsiriXBackupController] Erro ao executar findscu: %@", error.localizedDescription)
+                NSLog("[OsiriXBackupController] Error executing findscu: %@", error.localizedDescription)
                 reportVerificationFailure(studyUID: studyUID, message: "findscu count-check execution failed: \(error.localizedDescription)")
                 completion(false)
             }

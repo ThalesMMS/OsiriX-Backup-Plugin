@@ -11,19 +11,19 @@ struct BackupStudyRepository {
     func fetchPendingStudies() async -> [PendingStudy] {
         await MainActor.run {
             guard let database = DicomDatabase.activeLocalDatabase() else {
-                NSLog("[OsiriXBackupController] Nenhum banco de dados ativo encontrado.")
+                NSLog("[OsiriXBackupController] No active database found.")
                 return []
             }
 
             guard let studies = database.objects(forEntity: "Study") as? [DicomStudy] else {
-                NSLog("[OsiriXBackupController] Não foi possível carregar estudos do banco de dados.")
+                NSLog("[OsiriXBackupController] Could not load studies from database.")
                 return []
             }
 
             return studies.compactMap { study in
                 guard let uid = study.studyInstanceUID, !uid.isEmpty else {
                     let identifier = study.objectID.uriRepresentation().absoluteString
-                    NSLog("[OsiriXBackupController] Ignorando estudo sem StudyInstanceUID: %@", identifier)
+                    NSLog("[OsiriXBackupController] Skipping study without StudyInstanceUID: %@", identifier)
                     return nil
                 }
                 return PendingStudy(objectID: study.objectID, studyUID: uid)

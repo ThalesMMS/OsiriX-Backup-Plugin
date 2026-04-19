@@ -1,5 +1,6 @@
 import CoreData
 import Dispatch
+@testable import OsiriXBackupPlugin
 import XCTest
 
 final class BackupStateTests: XCTestCase {

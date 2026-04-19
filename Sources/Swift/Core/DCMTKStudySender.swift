@@ -107,10 +107,10 @@ public struct DCMTKStudySender: StudyTransferSending {
 
                 // Update progress
                 let progress = Double(transferredCount) / Double(exportedFiles.count)
-                NSLog("[DCMTKStudySender] Progresso: %.1f%% (%d/%d)", progress * 100, transferredCount, exportedFiles.count)
+                NSLog("[DCMTKStudySender] Progress: %.1f%% (%d/%d)", progress * 100, transferredCount, exportedFiles.count)
             } catch {
                 lastError = error.localizedDescription
-                NSLog("[DCMTKStudySender] Erro ao transferir arquivo %d/%d: %@", index + 1, exportedFiles.count, error.localizedDescription)
+                NSLog("[DCMTKStudySender] Error transferring file %d/%d: %@", index + 1, exportedFiles.count, error.localizedDescription)
 
                 // Continue transferring other files, but track the error
             }
