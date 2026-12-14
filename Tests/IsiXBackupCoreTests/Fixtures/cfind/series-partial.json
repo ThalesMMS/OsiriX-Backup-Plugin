@@ -1,0 +1,9 @@
+[{"QueryRetrieveLevel": "SERIES", "StudyInstanceUID": "1.2.826.0.1.3680043.8.498.1", "SeriesInstanceUID": "1.2.826.0.1.3680043.8.498.1.1",
+  "Modality": "CT", "SeriesNumber": "1", "NumberOfSeriesRelatedInstances": "150"},
+ {"QueryRetrieveLevel": "SERIES", "StudyInstanceUID": "1.2.826.0.1.3680043.8.498.1", "SeriesInstanceUID": "1.2.826.0.1.3680043.8.498.1.2",
+  "Modality": "SR", "SeriesNumber": "2", "NumberOfSeriesRelatedInstances": "1"},
+ {"QueryRetrieveLevel": "SERIES", "StudyInstanceUID": "1.2.826.0.1.3680043.8.498.1", "SeriesInstanceUID": "1.2.826.0.1.3680043.8.498.1.1",
+  "NumberOfSeriesRelatedInstances": ""},
+ {"QueryRetrieveLevel": "SERIES", "StudyInstanceUID": "1.2.826.0.1.3680043.8.498.1", "Modality": "PR"},
+ {"QueryRetrieveLevel": "SERIES", "StudyInstanceUID": "1.2.826.0.1.3680043.8.498.9", "SeriesInstanceUID": "1.2.826.0.1.3680043.8.498.9.1",
+  "NumberOfSeriesRelatedInstances": "5"}]

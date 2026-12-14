@@ -5,7 +5,9 @@ Use this guide to choose the right place for questions, bug reports, and feature
 ## First-Line Resources
 
 - Setup, build, configuration, deployment, and troubleshooting: [`README.md`](README.md)
-- Swift migration and integration guidance: [`Docs/MigrationNotes.md`](Docs/MigrationNotes.md)
+- How the plugin is built: [`Docs/Architecture.md`](Docs/Architecture.md)
+- Moving from the OsiriX plugin (1.x): [`Docs/MigrationNotes.md`](Docs/MigrationNotes.md)
+- Scope: IsiX DICOM Viewer only; Horos and OsiriX are not supported ([`AGENTS.md`](AGENTS.md))
 - Automated and manual validation scenarios: [`Docs/TestPlans.md`](Docs/TestPlans.md)
 
 ## GitHub Issues
@@ -17,7 +19,7 @@ Use GitHub Issues for:
 - Documentation gaps that block setup, testing, or deployment
 - Regression reports tied to a specific plugin version or commit
 
-Before opening an issue, check the troubleshooting table in `README.md` and include the environment and reproduction details requested in [`CONTRIBUTING.md`](CONTRIBUTING.md).
+Before opening an issue, check `README.md` and include the environment and reproduction details requested in [`CONTRIBUTING.md`](CONTRIBUTING.md).
 
 ## Usage Questions
 

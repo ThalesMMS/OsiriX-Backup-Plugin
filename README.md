@@ -1,143 +1,188 @@
-# OsiriX Backup Plugin
+# IsiX Backup
 
-An advanced backup plugin for OsiriX that automates sending DICOM studies to remote PACS or storage destinations with integrity checks, adaptive networking, and scheduling heuristics. The project now ships as a pure Swift implementation that leverages `OsiriXAPI` for host integration while maintaining rich functionality and an accessible configuration experience.
+A backup plugin for **[IsiX DICOM Viewer](https://github.com/ThalesMMS/IsiX-DICOM-Viewer-macOS)**:
+it sends the studies of the local database to a DICOM node (a PACS, a VNA, a
+second archive), can query the node before and after sending, retries what failed and reports every study
+that could not be backed up.
 
-## Highlights
-- Multi-strategy backups: full, incremental, differential, and smart prioritisation helpers
-- Intelligent queueing with priority, retry, and monitoring capabilities
-- SHA-256 integrity manifests and duplicate avoidance safeguards
-- Adaptive compression, bandwidth tuning, and deduplication engines
-- Comprehensive reporting, statistics export, and recovery tooling
+The plugin is a native `.isixplugin` bundle of IsiX plugin API version 1, written
+in Swift against **IsiXPluginKit**. IsiX DICOM Viewer is the only supported host:
+Horos is no longer maintained and OsiriX is no longer a target of this project
+(see [`AGENTS.md`](AGENTS.md)).
 
-## Repository Layout
-- `Sources/Swift/Core/` – Plugin entry point (`Plugin.swift`), backup engine (`OsiriXBackup.swift`), API wrappers, and foundational services
-- `Sources/Swift/Advanced/` – Optional modules that extend the core workflow with incremental backups, scheduling, monitoring, compression, and reporting helpers
-- `Sources/Swift/OsiriXBackupController.swift` – Central coordinator that wires the UI, user defaults, and backup engine together
-- `Resources/Info.plist` – OsiriX plugin metadata (bundle identifiers, menu registration)
-- `Resources/Settings.xib` – Interface Builder resource for the configuration window (used by both ObjC and Swift entry points)
-- `Scripts/` – Repository automation helpers (code collection and listing tools)
-- `Docs/` – Supplementary documentation: `MigrationNotes.md`, `ObjectiveCArchitecture.md`, and `TestPlans.md`
-- `OsiriXTestPlugin.xcodeproj` – Xcode project targeting the OsiriX plugin SDK
+## What it does
 
-## Swift Architecture Overview
+- **Back up all studies** of the local database, or **the studies selected** in
+  the database window, from the plugins menu of the database window or from the
+  backup window.
+- **Destination from IsiX Locations.** The destination is one of the DICOM nodes
+  configured in IsiX (Settings › Locations) with Send on. IsiX opens the
+  associations itself, with the node's transfer syntax and TLS settings; the
+  plugin needs no DCMTK tools of its own.
+- **Verification before sending** (C-FIND through IsiX, needs Query/Retrieve on the node):
+  - *Skip studies the destination already has* — a study-level query; a study
+    is skipped when the node holds at least as many instances as the local study.
+  - *Compare series and send only what is missing* — a series-level query; only
+    the series the node lacks, or holds fewer instances of, are sent.
+  - *Send every study* — no query.
+- **Check after sending** (optional): the node is queried again, and a study the
+  node does not hold completely is reported as failed and tried again.
+- **Retries** up to 1–10 attempts per study, with a growing delay; 1–4 studies
+  are processed at the same time. A run can be paused, resumed and stopped; it
+  stops on its own when the destination becomes unusable.
+- **Full, incremental and differential backups.** Each destination has its own
+  history. Full runs consider every study in scope, subject to the verification
+  choice. A successful full run of **all** studies sets the differential baseline.
+  A selection, failed run or interrupted run never replaces that baseline.
+  Choose *Full* and *Send every study* to force a complete transfer.
+- **Incremental** sends new and changed instances since the last successful
+  backup of each study. **Differential** resends all local changes since the
+  full baseline, including edits reverted since the last transfer. Without the
+  relevant baseline every local instance is eligible. Unchanged studies in
+  these modes bypass the node. Run a full check to look for remote losses.
+  *Forget* clears both baselines for the selected node.
+- **Automatic backups** use the selected mode for all studies while IsiX is
+  open. Choose daily, weekly, monthly or a numeric five-field cron expression.
+  For example, `0 2 * * 1-5` runs at 02:00 on weekdays. The fields are minute,
+  hour, day of month, month and weekday (Sunday 0 or 7). Lists, ranges and
+  steps are supported. Restricted day fields use OR. Times follow the local
+  calendar. A missing date such as February 31 is skipped. A rule without a
+  next run displays a warning. Runs never overlap.
+- **Progress and reports.** The window shows elapsed time, successful instances,
+  source bytes and average MB/s including hashing, pauses, queries and retries.
+  The counters advance when a study finishes. A notice appears after two
+  minutes without a completed study. Use *Export* for CSV, JSON (including
+  SHA-256 manifests) or HTML. Treat reports as sensitive because they include
+  study UIDs and diagnostic messages.
 
-The Swift port consolidates the plugin into layered modules that isolate UI, orchestration, and reusable services:
+### Integrity, duplicate handling and local copies
 
-1. **UI & Control Layer** – `OsiriXBackupSwift` (in `Plugin.swift`) responds to menu actions while `OsiriXBackupController` wires the settings UI, user defaults, and backup execution pipeline. The window still originates from `Settings.xib`, exposing host/port/AET fields, progress indicators, and verification toggles.
+The plugin streams each local file through SHA-256 before planning and rechecks
+the local files after a transfer. A repeated frame or identical copy of the same
+SOP Instance UID is sent once per study. Conflicting files with one UID fail the
+study. A recorded change takes precedence over matching remote counts.
+Older count-only history cannot prove an instance is unchanged.
 
-2. **Core Services Layer** – `OsiriXBackup` and `OsiriXBackupCore` provide caching, queue management, integrity validation, network optimization, statistics tracking, and error recovery through Swift value types and helper managers. Shared utilities such as the new `FindscuLocator` encapsulate discovery of the DCMTK toolchain and can be unit tested independently of the UI.
+IsiXPluginKit API 1 exposes C-FIND at study and series levels. These queries
+cannot compare file hashes or enumerate remote SOPs. Remote counts can match
+even when contents differ. A missing count cannot prove completeness, so the
+preflight includes the study or series and a postflight without counts reports
+a verification failure. No files are deleted from the destination.
 
-3. **Advanced Capabilities Layer** – `OsiriXBackupAdvanced` extends the core workflow with incremental/differential backups, intelligent scheduling, real-time monitoring, deduplication, compression, cloud syncing, disaster recovery, and notification hooks.
+**Keep lossless local copies** is off by default. It writes one gzip file per
+distinct SHA-256 under `~/Library/Application Support/IsiXBackup/Compressed/`,
+including files skipped on the network. Each copy is decompressed and checked
+against the original digest. To recover a file, expand `<sha256>.dcm.gz` with
+a gzip reader and compare the result with the digest in its name. Copies contain
+patient information, are unencrypted and remain until manually removed. Plan
+for disk space. Network compression follows the transfer syntax of the IsiX node.
 
-Key Swift types:
+### When something fails
 
-- `OsiriXBackupController` centralizes plugin initialization, menu dispatch, settings persistence, and `findscu` verification.
-- `OsiriXBackup` orchestrates DICOM export requests, invoking verification and queue management services.
-- `OsiriXBackupCore` houses transfer queues, hashing, compression, and manifest utilities used across backup strategies.
-- `FindscuLocator` resolves and validates the DCMTK CLI across bundled and system paths, caching results in `UserDefaults`.
-- `OsiriXBackupAdvanced` contributes optional schedulers, monitors, and policy engines that plug into the shared controller.
+A backup never fails silently.
 
-The Swift package now serves as the canonical source for both macOS builds and command-line unit tests, enabling CI coverage without requiring the OsiriX host.
+- **A study is all or nothing.** If the destination refuses any file of a study,
+  or does not hold the whole study when it is checked afterwards, the study
+  counts as failed, with how many of its files were sent. Retryable errors trigger another attempt.
+  The node may receive some files again.
+- **The run is best-effort.** A failed study does not stop the others. The run
+  stops early only when nothing else could succeed: the destination was removed
+  from Locations or turned off, or the plugin lost a permission.
+- **Every failed study is listed** in the window, with its step (reading the
+  database, querying, sending, checking), the reason given by IsiX or the
+  destination, and the number of attempts. *Copy Report* puts the whole report
+  on the clipboard; a run that ends with failures also says so in an alert.
+- **Settings that cannot be read are kept**, renamed
+  `settings.unreadable-<date>.json`, and the window says so, instead of being
+  replaced silently.
 
-## Prerequisites & Dependencies
-- macOS with OsiriX (MD or non-MD) and its plugin SDK installed
-- Xcode (recommended 14+) with command line tools
-- Swift 5.9 or newer to build the Swift Package Manager test suite
-- DCMTK utilities (e.g., `findscu`) available either on `$PATH` or bundled inside the plugin resources; the `FindscuLocator` service automatically tests and caches the path
-- Access to a DICOM destination (AE Title, host, port) for backup testing
-- Optional: Compression framework (`Compression.framework`) for manifest persistence optimisations
+## Requirements
 
-## Fresh-Clone Framework Setup
+- macOS 15 or later.
+- IsiX DICOM Viewer 6.0 or later (plugin API version 1), outside the Mac App
+  Store edition (which does not load plugins).
+- To build: Xcode 16 or later. The IsiXPluginKit SDK is in [`SDK/`](SDK/)
+  (IsiX DICOM Viewer 6.0.8, API 1, kit 1.0.0).
 
-`OsiriXAPI.framework` is not bundled in this repository. On a new machine, copy it from an installed OsiriX application or from the OsiriX plugin SDK distribution. Common app-bundle locations include:
+## Building and installing
 
-- `/Applications/OsiriX.app/Contents/Frameworks/OsiriXAPI.framework`
-- `/Applications/OsiriX MD.app/Contents/Frameworks/OsiriXAPI.framework`
-- `/Applications/Horos.app/Contents/Frameworks/OsiriXAPI.framework`
+```bash
+script/build.sh                              # Debug, this Mac's architecture
+script/build.sh --configuration Release      # Release, arm64 and x86_64
+```
 
-If the framework is not in one of those paths, inspect the installed OsiriX app bundle's `Contents/Frameworks/` directory for `OsiriXAPI.framework`.
+The bundle is written to `build/Products/<configuration>/IsiXBackup.isixplugin`,
+signed ad hoc and checked by `script/verify_bundle.py` the way IsiX checks it
+before loading it. Quit IsiX, then:
 
-Place `OsiriXAPI.framework` at the project root, beside `Package.swift` and `Sources/`. The Xcode project already sets `FRAMEWORK_SEARCH_PATHS` to `$(PROJECT_DIR)`, so no build setting changes are required when the framework is in that location.
+```bash
+script/install.py install build/Products/Release/IsiXBackup.isixplugin
+```
 
-After the framework is present, Xcode should resolve it automatically. If it still appears missing, re-add `OsiriXAPI.framework` from the project root through the target's *Frameworks and Libraries* section.
+which installs it into `~/Library/Application Support/IsiX/Plugins/`. Start
+IsiX again; the plugin appears in the Plugins window and its commands in the
+plugins menu of the database window:
 
-## Building the Plugin
-1. Open `OsiriXTestPlugin.xcodeproj` in Xcode.
-2. Select the desired scheme (e.g., `OsiriXTestPlugin`).
-3. Ensure the target SDK matches the OsiriX version you are extending.
-4. Build the project. Xcode produces a plugin bundle (`.osirixplugin`).
-5. Copy the built bundle into OsiriX’s plugin directory, for example:
-   - `~/Library/Application Support/OsiriX/Plugins`
-   - `/Applications/OsiriX MD.app/Contents/PlugIns`
-6. Relaunch OsiriX.
+- **IsiX Backup…** — the backup window
+- **IsiX Backup: Back Up All Studies**
+- **IsiX Backup: Back Up Selected Studies**
 
-After a successful install, the *Plugins* menu should include *Iniciar Backup DICOM* and *Configurações de Backup*. Selecting *Configurações de Backup* should open the configuration window titled *Configuração de Backup DICOM*.
+`script/run-isolated.sh` starts IsiX with a disposable home folder for testing.
 
-## Configuration Workflow
+## Using it
 
-The `Settings` window collects connection and verification options:
+1. In IsiX, add the destination in Settings › Locations, with **Send** on, and
+   **Query/Retrieve** on if you want verification.
+2. Open **IsiX Backup…**, choose the destination and the verification, and click
+   **Back Up All Studies** or **Back Up Selection**.
+3. Follow the progress in the window. At the end, the status line says how many
+   studies were sent, were already on the destination, or failed.
 
-- **Host** – Destination server hostname or IP
-- **Port** – DICOM port (default 104)
-- **Destination AE Title** – Remote AE
-- **Local AE Title** – Calling AE used by DCMTK `storeSCU`
-- **Skip existence verification** – Bypass `findscu` queries (faster but risks duplication)
-- **Use simplified verification** – Default-enabled check using lightweight study-level counts
+The settings and the history of backups are kept in
+`~/Library/Application Support/IsiXBackup/` (`settings.json`, `history.json`,
+both plain JSON), not in IsiX's preferences. The folder is private to the user (`0700`,
+files `0600`), since the history names studies by their UIDs; if it cannot be
+made private, the plugin keeps nothing on disk and the window says so. The plugin logs with the unified log, subsystem
+`com.thalesmms.isix.backup` (Console.app, or
+`log stream --predicate 'subsystem == "com.thalesmms.isix.backup"'`).
 
-Values persist through `NSUserDefaults` keys (`OsiriXBackupHostAddress`, `OsiriXBackupPortNumber`, etc.), allowing the Swift entry point to share configuration with existing OsiriX preferences.
+## Repository layout
 
-## Running Backups
-1. Launch OsiriX and open the *Iniciar Backup DICOM* menu item.
-2. Confirm configuration or adjust settings before starting.
-3. The plugin enumerates studies from the active `DicomDatabase`, queues transfers, and displays live progress via the status label and determinate progress bar.
-4. Verification options determine how the plugin prevents duplicates:
-   - **Simplified** – Uses `studyExistsWithCountCheck:` to issue a single C-FIND for study presence.
-   - **Full integrity** – Builds per-series counts, compares hashes, and inspects manifests before resending.
-   - **Skip** – Disables verification (not recommended unless the destination is authoritative for deduplication).
-5. Transfers execute through `DCMTKStoreSCU`, supporting up to `MAX_SIMULTANEOUS_TRANSFERS` (2 by default). A retry map guards against transient failures, with exponential backoff managed by `OsiriXErrorRecoveryManager`.
+| Path | Contents |
+| --- | --- |
+| `Sources/IsiXBackupCore/` | The engine, independent of IsiXPluginKit: settings, run state, C-FIND evaluation, planning, reports |
+| `Sources/IsiXBackupPlugin/` | The `.isixplugin` side: entry class, IsiXPluginKit adapters, window, localized resources |
+| `Tests/IsiXBackupCoreTests/` | Unit tests of the core (`swift test`) |
+| `Config/` | Build settings, `Info.plist` (API version, capabilities, entry class), exported symbols |
+| `SDK/` | The IsiXPluginKit SDK |
+| `script/` | Build, verification, SDK check, install and isolated-run scripts |
+| `Docs/` | [Architecture](Docs/Architecture.md), [test plans](Docs/TestPlans.md) and [migration notes](Docs/MigrationNotes.md) |
 
-Pausing or stopping allows in-flight transfers to finish gracefully while new ones are deferred. On completion, the plugin exports statistics to `/tmp/osirix_backup_stats.(csv|json)` and an HTML report, opening the latter in the default browser.
+## Testing
 
-## Testing & Validation
+```bash
+swift test
+```
 
-- Automated coverage lives under `Tests/OsiriXBackupPluginTests`. Run `swift test` to execute queue management, integrity validation, and findscu discovery tests without launching OsiriX.
-- Manual validation scenarios (UI walkthrough, progress monitoring, manifest inspection) are documented in [`Docs/TestPlans.md`](Docs/TestPlans.md) for execution inside OsiriX.
+runs the core's tests without IsiX. The manual checks in IsiX are in
+[`Docs/TestPlans.md`](Docs/TestPlans.md).
 
-## Advanced Features
-- **Incremental & Differential Backups** – `OsiriXIncrementalBackupManager` snapshots hashes per study to compute deltas (`recordBackupSnapshot:`, `studiesForIncrementalBackup:`).
-- **Smart (Rule-Based) Backup** – `OsiriXStudyClassifier` prioritises studies using modality-specific rules and study age heuristics before enqueuing them in `OsiriXTransferQueue`.
-- **Network Optimization** – `OsiriXNetworkOptimizer` adapts chunk sizes and windowing for Wi-Fi, Ethernet, or cellular contexts and can measure bandwidth against destinations.
-- **Deduplication** – `OsiriXDeduplicationEngine` fingerprints images to skip duplicates and optionally rebuilds its database across sessions.
-- **Compression** – `OsiriXCompressionEngine` selects a compression algorithm per modality (e.g., JPEG2000 lossless for CT/MR) and estimates savings before applying.
-- **Real-Time Monitoring** – `OsiriXRealtimeMonitor` aggregates live metrics (speed, CPU, disk) and emits alerts when thresholds are breached (e.g., stalled transfers, low disk space).
-- **Scheduling** – `OsiriXBackupScheduler` and `OsiriXSmartScheduler` support cron-like triggers (daily incremental at 02:00, weekly full at 03:00) and can pause during peak hours.
-- **Reporting & Recovery** – `OsiriXBackupStatistics` exports CSV/JSON, `OsiriXBackupReportGenerator` produces styled HTML, and `OsiriXDisasterRecovery` (stubbed) prepares recovery points.
-- **Extensibility Hooks** – Cloud integration, bandwidth QoS, notification channels (email/push/SMS), data encryption, and audit logging classes provide scaffolding for future integrations.
+## Coming from the OsiriX plugin
 
-## Deployment Checklist
-- Verify `findscu` availability: the plugin first looks for a bundled copy at `Contents/Resources/findscu`; otherwise configure a Homebrew or manual path.
-- Confirm the destination AE accepts C-STORE requests from the configured local AE.
-- Ensure `/tmp` is writable for report and statistics exports.
-- Grant OsiriX the necessary macOS permissions to launch helper tasks (DCMTK tools) and read from the DICOM database.
-
-## Troubleshooting
-- **Cannot locate `findscu`** – Use *Configurações de Backup* to browse for the executable or install DCMTK. The plugin logs warnings and offers to skip verification if unavailable.
-- **Duplicate studies on destination** – Disable *Skip verification* and enable *Use simplified verification* (default). For stricter checks, ensure full verification is active.
-- **Stalled progress** – Inspect OsiriX logs for `Transfer may be stalled` alerts; adjust network optimizer settings or reduce concurrent transfers.
-- **Access denied to destination** – Confirm TLS certificates and credentials in `OsiriXBackupDestination.authenticationCredentials` are populated if the PACS requires authentication.
-
-## Development Tips
-- The plugin targets the OsiriX SDK; see *Fresh-Clone Framework Setup* above for `OsiriXAPI.framework` placement and resolution steps.
-- Update `Info.plist` to localize menu titles or expose additional configuration commands.
-- The Swift controller loads `Settings.xib`, so customising it updates the plugin UI without additional wiring.
-- When adding new modules, register them in `initializeAdvancedFeatures` within `OsiriXBackup.swift` to ensure state is prepared during plugin initialization.
-
-## Roadmap Ideas
-- Implement real cloud upload/download flows in `OsiriXCloudIntegration`
-- Complete encryption pipeline in `OsiriXDataEncryption` with key rotation policy
-- Surface advanced scheduling and monitoring controls directly in the UI
-- Add automated unit/integration tests for manifest validation and retry logic
+Version 2 replaces the OsiriX/Horos plugin (`OsiriXBackup.osirixplugin`, 1.x). See
+[`Docs/MigrationNotes.md`](Docs/MigrationNotes.md) for what changed.
 
 ## License
 
-This project is released under the [MIT License](LICENSE).
+Copyright © 2024–2026 Thales Matheus Mendonça Santos.
+
+IsiX Backup is free software: you can redistribute it and/or modify it under the terms of the GNU Lesser General
+Public License as published by the Free Software Foundation, version 3 of the License (LGPL-3.0-only). It is
+distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. The notice is in [`LICENSE`](LICENSE), the text of the licence
+in [`COPYING.LESSER`](COPYING.LESSER) and the text of the GNU General Public License, which it incorporates, in
+[`COPYING`](COPYING). Revisions published before 2026-12-07 were under the GNU General Public License, version 3 or
+later, and those before 2026-11-25 under the MIT licence.
+
+The IsiXPluginKit SDK in `SDK/` is distributed under
+the GNU LGPL version 3 (see `SDK/COPYING.LESSER`).

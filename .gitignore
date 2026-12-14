@@ -1,3 +1,14 @@
-/OsiriXAPI.framework
+# macOS metadata.
 .DS_Store
-/.build
+
+# Xcode local state and build output.
+/.swiftpm/
+xcuserdata/
+DerivedData/
+build/
+
+# Swift Package Manager build output.
+.build/
+
+# Per-machine overrides, such as another SDK folder.
+/Config/SDK.local.xcconfig

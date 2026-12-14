@@ -1,21 +1,21 @@
 # Contributing
 
-Thank you for helping improve the OsiriX Backup Plugin. This project touches DICOM transfer, backup validation, and logging paths, so small changes should still be tested carefully and described with enough context for maintainers to reproduce the result.
+Thank you for helping improve IsiX Backup, the backup plugin for IsiX DICOM Viewer. IsiX DICOM Viewer is the only supported host: do not add code for Horos or OsiriX (see [`AGENTS.md`](AGENTS.md)). This project touches DICOM transfer, backup validation, and logging paths, so small changes should still be tested carefully and described with enough context for maintainers to reproduce the result.
 
 ## Development Setup
 
 Follow the setup flow in [`README.md`](README.md):
 
-1. Clone the repository.
-2. Copy `OsiriXAPI.framework` from an installed OsiriX application or the OsiriX plugin SDK into the project root, beside `Package.swift`. This framework is a local dependency and is intentionally ignored by git.
-3. Install Xcode and command line tools that support Swift 5.9 or newer.
-4. Run the automated test suite:
+1. Clone the repository. The IsiXPluginKit SDK is already in `SDK/`.
+2. Install Xcode 16 or later (Swift 6).
+3. Run the automated test suite and build the plugin:
 
 ```bash
 swift test
+script/build.sh
 ```
 
-For host-level validation, build `OsiriXTestPlugin.xcodeproj`, install the resulting plugin bundle into a staging OsiriX environment, and follow the manual scenarios in [`Docs/TestPlans.md`](Docs/TestPlans.md).
+For host-level validation, install the bundle into a test IsiX DICOM Viewer (`script/install.py install`, or `script/run-isolated.sh` for a disposable home folder) and follow the manual scenarios in [`Docs/TestPlans.md`](Docs/TestPlans.md).
 
 ## Contribution Workflow
 
@@ -29,15 +29,15 @@ For host-level validation, build `OsiriXTestPlugin.xcodeproj`, install the resul
 
 When reporting a reproducible problem, include:
 
-- OsiriX or OsiriX MD version
+- IsiX DICOM Viewer version
 - macOS version
 - Plugin version or commit SHA
-- Build path: Xcode build, Swift package test, or installed plugin bundle
+- Build path: `script/build.sh`, Swift package test, or installed plugin bundle
 - Steps to reproduce
 - Expected behavior and actual behavior
-- Relevant sanitized excerpts from `~/Library/Logs/OsiriXBackup.log`
+- Relevant sanitized excerpts of the plugin's log (`log show --predicate 'subsystem == "com.thalesmms.isix.backup"' --last 1h`)
 - Destination type if relevant, such as test PACS, staging storage, or mock service
-- Whether `findscu` and other DCMTK utilities are bundled, installed on `$PATH`, or configured manually
+- Whether the destination node has Send and Query/Retrieve on in IsiX Locations
 
 Keep log excerpts short and remove local hostnames, usernames, network paths, AE titles, study identifiers, and any operational details that should not be public.
 
@@ -46,11 +46,11 @@ Keep log excerpts short and remove local hostnames, usernames, network paths, AE
 Before opening a PR:
 
 - Run `swift test`.
-- Build the Xcode project when the change touches plugin integration, resources, or `OsiriXAPI` usage.
-- Add or update tests for queueing, integrity validation, `findscu` discovery, or other logic changes where practical.
+- Run `script/build.sh` when the change touches the plugin side, resources, or IsiXPluginKit usage; it must build without warnings.
+- Add or update tests for the engine, planning, C-FIND evaluation, settings or other logic changes.
 - Link the related issue and complete `.github/PULL_REQUEST_TEMPLATE.md` with a brief summary.
-- Describe any manual validation performed in OsiriX.
-- Call out known limitations, skipped tests, or areas that require maintainer validation with a real OsiriX installation.
+- Describe any manual validation performed in IsiX DICOM Viewer.
+- Call out known limitations, skipped tests, or areas that require maintainer validation with a real IsiX DICOM Viewer installation.
 
 ## Data Safety
 

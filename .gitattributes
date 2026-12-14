@@ -1,4 +1,2 @@
-# Treat bundled Objective-C frameworks as vendored to exclude them from GitHub Linguist stats
-Frameworks/** linguist-vendored
-*.framework/** linguist-vendored
-Tests/** linguist-vendored
+# Auto detect text files and perform LF normalization
+* text=auto
